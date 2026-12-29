@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -5,29 +7,45 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::events::{AcpEvent, map_notification, map_permission_request};
+use crate::events::{AcpEvent, map_notification, map_permission_request, map_url_elicitation};
 use crate::process::{AcpError, EventHandler, PermissionHandler};
 use crate::protocol::{
     IncomingMessage, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    METHOD_SESSION_REQUEST_PERMISSION, PermissionOutcome, PermissionResponseResult, RequestId,
-    encode_json_line, parse_incoming_line,
+    METHOD_SESSION_REQUEST_PERMISSION, METHOD_URL_ELICITATION, PermissionOutcome,
+    PermissionResponseResult, RequestId, encode_json_line, parse_incoming_line,
 };
+use crate::wire_log::{WireDirection, WireLogBuffer};
 
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 
 pub(crate) type PendingMap = Arc<Mutex<HashMap<u64, SyncSender<Result<Value, AcpError>>>>>;
+pub(crate) type PendingStartedMap = Arc<Mutex<HashMap<u64, Instant>>>;
 pub(crate) type SharedWriter = Arc<Mutex<Option<BufWriter<ChildStdin>>>>;
+
+pub(crate) struct ReaderContext {
+    pub(crate) writer: SharedWriter,
+    pub(crate) pending: PendingMap,
+    pub(crate) pending_started: PendingStartedMap,
+    pub(crate) wire_log: Arc<WireLogBuffer>,
+    pub(crate) alive: Arc<AtomicBool>,
+    pub(crate) on_event: Option<EventHandler>,
+    pub(crate) on_permission: Option<PermissionHandler>,
+}
 
 pub(crate) fn write_json_message<T: Serialize>(
     writer: &SharedWriter,
+    wire_log: &WireLogBuffer,
+    method: Option<&str>,
     msg: &T,
 ) -> Result<(), AcpError> {
     let line = encode_json_line(msg)?;
+    let trimmed = line.trim_end_matches('\n').to_owned();
     let mut guard = writer
         .lock()
         .map_err(|_| AcpError::Protocol("stdin writer lock poisoned".to_owned()))?;
@@ -36,20 +54,40 @@ pub(crate) fn write_json_message<T: Serialize>(
     };
     stdin.write_all(line.as_bytes())?;
     stdin.flush()?;
+    wire_log.push(
+        WireDirection::Outbound,
+        method.map(str::to_owned),
+        trimmed,
+        None,
+    );
     Ok(())
 }
 
-pub(crate) fn remove_pending(pending: &PendingMap, id: u64) {
+pub(crate) fn remove_pending(
+    pending: &PendingMap,
+    pending_started: &PendingStartedMap,
+    id: u64,
+) {
     if let Ok(mut map) = pending.lock() {
         map.remove(&id);
     }
+    if let Ok(mut started) = pending_started.lock() {
+        started.remove(&id);
+    }
 }
 
-pub(crate) fn fail_all_pending(pending: &PendingMap, reason: &str) {
+pub(crate) fn fail_all_pending(
+    pending: &PendingMap,
+    pending_started: &PendingStartedMap,
+    reason: &str,
+) {
     let waiters: Vec<SyncSender<Result<Value, AcpError>>> = match pending.lock() {
         Ok(mut map) => map.drain().map(|(_, tx)| tx).collect(),
         Err(_) => return,
     };
+    if let Ok(mut started) = pending_started.lock() {
+        started.clear();
+    }
     for tx in waiters {
         if let Err(_err) = tx.send(Err(AcpError::ProcessExited(reason.to_owned()))) {
             continue;
@@ -72,11 +110,7 @@ pub(crate) fn join_thread(slot: &Mutex<Option<JoinHandle<()>>>) {
 
 pub(crate) fn spawn_reader_thread(
     stdout: ChildStdout,
-    writer: SharedWriter,
-    pending: PendingMap,
-    alive: Arc<AtomicBool>,
-    on_event: Option<EventHandler>,
-    on_permission: Option<PermissionHandler>,
+    ctx: ReaderContext,
 ) -> Result<JoinHandle<()>, AcpError> {
     let handle = thread::Builder::new()
         .name("acp-stdout-reader".to_owned())
@@ -96,25 +130,51 @@ pub(crate) fn spawn_reader_thread(
                         }
                         match parse_incoming_line(trimmed) {
                             Ok(IncomingMessage::Response(resp)) => {
-                                dispatch_response(&pending, resp);
+                                let latency_ms = take_latency_ms(&ctx.pending_started, &resp.id);
+                                ctx.wire_log.push(
+                                    WireDirection::Inbound,
+                                    None,
+                                    trimmed.to_owned(),
+                                    latency_ms,
+                                );
+                                dispatch_response(&ctx.pending, resp);
                             }
                             Ok(IncomingMessage::Notification(notif)) => {
-                                if let Some(handler) = &on_event
+                                ctx.wire_log.push(
+                                    WireDirection::Inbound,
+                                    Some(notif.method.clone()),
+                                    trimmed.to_owned(),
+                                    None,
+                                );
+                                if let Some(handler) = &ctx.on_event
                                     && let Some(event) = map_notification(&notif)
                                 {
                                     handler(event);
                                 }
                             }
                             Ok(IncomingMessage::Request(req)) => {
+                                ctx.wire_log.push(
+                                    WireDirection::Inbound,
+                                    Some(req.method.clone()),
+                                    trimmed.to_owned(),
+                                    None,
+                                );
                                 handle_server_request(
                                     req,
-                                    &writer,
-                                    on_event.as_ref(),
-                                    on_permission.as_ref(),
+                                    &ctx.writer,
+                                    &ctx.wire_log,
+                                    ctx.on_event.as_ref(),
+                                    ctx.on_permission.as_ref(),
                                 );
                             }
                             Err(err) => {
-                                if let Some(handler) = &on_event {
+                                ctx.wire_log.push(
+                                    WireDirection::Inbound,
+                                    None,
+                                    trimmed.to_owned(),
+                                    None,
+                                );
+                                if let Some(handler) = &ctx.on_event {
                                     handler(AcpEvent::ProtocolError {
                                         message: format!("failed to parse ACP stdout line: {err}"),
                                     });
@@ -129,9 +189,9 @@ pub(crate) fn spawn_reader_thread(
                 }
             }
 
-            alive.store(false, Ordering::Release);
-            fail_all_pending(&pending, &exit_reason);
-            if let Some(handler) = &on_event {
+            ctx.alive.store(false, Ordering::Release);
+            fail_all_pending(&ctx.pending, &ctx.pending_started, &exit_reason);
+            if let Some(handler) = &ctx.on_event {
                 handler(AcpEvent::ProcessExited {
                     status: None,
                     reason: exit_reason,
@@ -170,6 +230,14 @@ pub(crate) fn spawn_stderr_thread(
     Ok(handle)
 }
 
+fn take_latency_ms(pending_started: &PendingStartedMap, id: &RequestId) -> Option<u64> {
+    let RequestId::Number(num_id) = id else {
+        return None;
+    };
+    let started = pending_started.lock().ok()?.remove(num_id)?;
+    Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+}
+
 fn dispatch_response(pending: &PendingMap, resp: JsonRpcResponse) {
     let RequestId::Number(id) = resp.id else {
         return;
@@ -193,19 +261,48 @@ fn dispatch_response(pending: &PendingMap, resp: JsonRpcResponse) {
 fn handle_server_request(
     req: JsonRpcRequest,
     writer: &SharedWriter,
+    wire_log: &WireLogBuffer,
     on_event: Option<&EventHandler>,
     on_permission: Option<&PermissionHandler>,
 ) {
+    if req.method == METHOD_URL_ELICITATION {
+        match map_url_elicitation(Some(req.id.clone()), req.params.as_ref()) {
+            Ok(params) => {
+                if let Some(handler) = on_event {
+                    handler(AcpEvent::UrlElicitationRequested {
+                        request_id: Some(req.id.clone()),
+                        params,
+                    });
+                }
+                let resp = JsonRpcResponse::ok(req.id, Value::Null);
+                send_best_effort(writer, wire_log, Some(METHOD_URL_ELICITATION), &resp, on_event);
+            }
+            Err(msg) => {
+                let resp = JsonRpcResponse::err(
+                    req.id,
+                    JsonRpcError {
+                        code: JSONRPC_INVALID_PARAMS,
+                        message: msg,
+                        data: None,
+                    },
+                );
+                send_best_effort(writer, wire_log, Some(METHOD_URL_ELICITATION), &resp, on_event);
+            }
+        }
+        return;
+    }
+
     if req.method != METHOD_SESSION_REQUEST_PERMISSION {
+        let method = req.method.clone();
         let resp = JsonRpcResponse::err(
             req.id,
             JsonRpcError {
                 code: JSONRPC_METHOD_NOT_FOUND,
-                message: format!("unsupported client method: {}", req.method),
+                message: format!("unsupported client method: {method}"),
                 data: None,
             },
         );
-        send_best_effort(writer, &resp, on_event);
+        send_best_effort(writer, wire_log, Some(&method), &resp, on_event);
         return;
     }
 
@@ -220,7 +317,13 @@ fn handle_server_request(
                     data: None,
                 },
             );
-            send_best_effort(writer, &resp, on_event);
+            send_best_effort(
+                writer,
+                wire_log,
+                Some(METHOD_SESSION_REQUEST_PERMISSION),
+                &resp,
+                on_event,
+            );
             return;
         }
     };
@@ -251,15 +354,23 @@ fn handle_server_request(
     };
 
     let resp = JsonRpcResponse::ok(req.id, result_value);
-    send_best_effort(writer, &resp, on_event);
+    send_best_effort(
+        writer,
+        wire_log,
+        Some(METHOD_SESSION_REQUEST_PERMISSION),
+        &resp,
+        on_event,
+    );
 }
 
 fn send_best_effort<T: Serialize>(
     writer: &SharedWriter,
+    wire_log: &WireLogBuffer,
+    method: Option<&str>,
     msg: &T,
     on_event: Option<&EventHandler>,
 ) {
-    if let Err(err) = write_json_message(writer, msg)
+    if let Err(err) = write_json_message(writer, wire_log, method, msg)
         && let Some(handler) = on_event
     {
         handler(AcpEvent::ProtocolError {

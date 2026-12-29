@@ -1,7 +1,10 @@
+#![forbid(unsafe_code)]
+
 use serde_json::Value;
 
 use crate::protocol::{
-    JsonRpcNotification, METHOD_SESSION_UPDATE, PermissionRequestParams, RequestId,
+    JsonRpcNotification, METHOD_SESSION_UPDATE, METHOD_URL_ELICITATION, PermissionRequestParams,
+    RequestId, UrlElicitationParams,
 };
 
 /// Normalized in-memory event mapped from ACP notifications and lifecycle signals.
@@ -34,6 +37,10 @@ pub enum AcpEvent {
     PermissionRequested {
         request_id: RequestId,
         params: PermissionRequestParams,
+    },
+    UrlElicitationRequested {
+        request_id: Option<RequestId>,
+        params: UrlElicitationParams,
     },
     ModelChanged {
         session_id: String,
@@ -92,6 +99,13 @@ fn extract_chunk_text(update: &Value) -> Option<String> {
 /// Map an inbound JSON-RPC notification into an [`AcpEvent`].
 #[must_use]
 pub fn map_notification(notification: &JsonRpcNotification) -> Option<AcpEvent> {
+    if notification.method == METHOD_URL_ELICITATION {
+        let params = map_url_elicitation(None, notification.params.as_ref()).ok()?;
+        return Some(AcpEvent::UrlElicitationRequested {
+            request_id: None,
+            params,
+        });
+    }
     if notification.method != METHOD_SESSION_UPDATE {
         return Some(AcpEvent::SessionUpdateRaw {
             session_id: notification
@@ -181,4 +195,16 @@ pub fn map_permission_request(
 ) -> Result<PermissionRequestParams, String> {
     let raw = params.cloned().unwrap_or(Value::Null);
     serde_json::from_value(raw).map_err(|err| format!("invalid permission request {request_id}: {err}"))
+}
+
+/// Decode a `session/url_elicitation` payload into [`UrlElicitationParams`].
+pub fn map_url_elicitation(
+    request_id: Option<RequestId>,
+    params: Option<&Value>,
+) -> Result<UrlElicitationParams, String> {
+    let raw = params.cloned().unwrap_or(Value::Null);
+    serde_json::from_value(raw).map_err(|err| match request_id {
+        Some(id) => format!("invalid url elicitation request {id}: {err}"),
+        None => format!("invalid url elicitation notification: {err}"),
+    })
 }

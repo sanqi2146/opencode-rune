@@ -91,6 +91,43 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Lightweight cross-target descriptor for read-only CLI discovery in UI dialogs.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredCli {
+    pub command: String,
+    pub available: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use acp_backend::DiscoveredCli;
+
+/// Scans `PATH` read-only for known ACP CLIs (returns empty on `wasm32`).
+pub fn discover_local_clis() -> Vec<DiscoveredCli> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        acp_backend::discover_local_clis()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
+/// Whether `agy` was detected in the current process `PATH`.
+pub fn is_antigravity_cli_available() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        acp_backend::discover_local_clis()
+            .into_iter()
+            .any(|cli| cli.available && cli.preset.command == "agy")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 /// Adds or replaces the official `Antigravity (agy acp)` ACP preset in `server.list`.
 pub fn add_antigravity_preset(_s: &mut App) -> Result<(), String> {
     let entry = AcpServer::antigravity_preset();
@@ -134,20 +171,24 @@ pub fn add_custom_acp(
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
     use acp_backend::{
-        AcpError, AcpPool, AcpPreset, AcpProcess, ClientInfo, EventHandler, PermissionHandler,
-        PromptContentBlock, SessionNewParams, SessionNewResult, SessionPromptParams,
-        SessionPromptResult,
+        AcpError, AcpPool, AcpPreset, AcpProcess, AgentCapabilities, ClientInfo, EventHandler,
+        PermissionHandler, PromptContentBlock, PromptQueue, QueuedPrompt, SessionBoardSummary,
+        SessionForkResult, SessionIndex, SessionIndexEntry, SessionNewResult, SessionPromptParams,
+        SessionPromptResult, WireLogEntry, ZeroInjectionReport,
     };
 
     use super::AcpServer;
 
     const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+    const SESSION_INDEX_FILE: &str = "acp-session-index.json";
 
     static POOL: OnceLock<Arc<AcpPool>> = OnceLock::new();
+    static SESSION_INDEX: OnceLock<Mutex<SessionIndex>> = OnceLock::new();
+    static PROMPT_QUEUE: OnceLock<Mutex<PromptQueue>> = OnceLock::new();
 
     /// Returns the process-wide lazy ACP subprocess pool.
     pub fn pool() -> Arc<AcpPool> {
@@ -163,6 +204,29 @@ mod native {
         }))
     }
 
+    fn session_index_path() -> Option<PathBuf> {
+        crate::dirs::data().map(|d| d.join(SESSION_INDEX_FILE))
+    }
+
+    fn session_index() -> &'static Mutex<SessionIndex> {
+        SESSION_INDEX.get_or_init(|| {
+            let mut idx = session_index_path()
+                .and_then(|p| SessionIndex::load(p).ok())
+                .unwrap_or_else(SessionIndex::new);
+            let repaired = idx.reconcile_orphaned_running();
+            if repaired > 0
+                && let Some(path) = session_index_path()
+            {
+                let _ = idx.save_atomic(path);
+            }
+            Mutex::new(idx)
+        })
+    }
+
+    fn prompt_queue() -> &'static Mutex<PromptQueue> {
+        PROMPT_QUEUE.get_or_init(|| Mutex::new(PromptQueue::new()))
+    }
+
     fn to_preset(server: &AcpServer) -> Result<AcpPreset, AcpError> {
         let preset = AcpPreset::custom(
             server.key.clone(),
@@ -173,9 +237,11 @@ mod native {
         Ok(preset)
     }
 
-    /// Lazily spawns/reuses the ACP process for `(server.key, cwd)` and creates a new session.
+    /// Lazily spawns/reuses the ACP process for `(server.key, cwd)` and opens a session using
+    /// the agent's negotiated capabilities (`resume` -> `load` -> `new`).
     pub fn open_session(
         server: &AcpServer,
+        session_id: Option<&str>,
         cwd: PathBuf,
         on_event: Option<EventHandler>,
         on_permission: Option<PermissionHandler>,
@@ -184,8 +250,93 @@ mod native {
         let proc_ref = pool().get_or_spawn(preset, cwd.clone(), on_event, on_permission)?;
         let _ = proc_ref.initialize()?;
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let created = proc_ref.session_new(SessionNewParams { cwd: cwd_str, mcp_servers: Vec::new() })?;
+        let created = proc_ref.open_session_smart(session_id, cwd_str)?;
         Ok((proc_ref, created))
+    }
+
+    /// Returns the negotiated [`AgentCapabilities`] for a live `(server_key, cwd)` process.
+    pub fn capabilities(server_key: &str, cwd: &Path) -> Option<AgentCapabilities> {
+        pool().get(server_key, cwd).map(|proc_ref| proc_ref.capabilities())
+    }
+
+    /// Returns a snapshot of the in-memory raw JSON-RPC wire log for `(server_key, cwd)`.
+    pub fn wire_log_snapshot(server_key: &str, cwd: &Path) -> Vec<WireLogEntry> {
+        pool()
+            .get(server_key, cwd)
+            .map_or_else(Vec::new, |proc_ref| proc_ref.wire_log_snapshot())
+    }
+
+    /// Clears the in-memory raw JSON-RPC wire log for `(server_key, cwd)`.
+    pub fn clear_wire_log(server_key: &str, cwd: &Path) {
+        if let Some(proc_ref) = pool().get(server_key, cwd) {
+            proc_ref.clear_wire_log();
+        }
+    }
+
+    /// Returns a self-verifiable [`ZeroInjectionReport`] for `server_key` if saved or active.
+    pub fn zero_injection_report(server_key: &str) -> Option<ZeroInjectionReport> {
+        let pool_ref = pool();
+        for key in pool_ref.active_keys() {
+            if key.server_key == server_key
+                && let Some(proc_ref) = pool_ref.get(server_key, &key.cwd)
+            {
+                return Some(proc_ref.zero_injection_report());
+            }
+        }
+        let saved = super::super::acp_list()
+            .into_iter()
+            .find(|entry| entry.key == server_key)?;
+        let preset = to_preset(&saved).ok()?;
+        Some(ZeroInjectionReport::from_preset(&preset))
+    }
+
+    /// Returns aggregate session counts across `idle / running / waiting_for_approval / errored / interrupted`.
+    pub fn board_summary() -> SessionBoardSummary {
+        session_index()
+            .lock()
+            .map_or_else(|_| SessionBoardSummary::default(), |idx| idx.board_summary())
+    }
+
+    /// Lists child sessions whose `parent_session_id` matches the given session ID.
+    pub fn children_of(parent_session_id: &str) -> Vec<SessionIndexEntry> {
+        session_index().lock().map_or_else(
+            |_| Vec::new(),
+            |idx| idx.children_of(parent_session_id).into_iter().cloned().collect(),
+        )
+    }
+
+    /// Enqueues a user-authored follow-up prompt for `session_id`.
+    pub fn enqueue_prompt(session_id: &str, text: &str) -> Option<QueuedPrompt> {
+        let mut guard = prompt_queue().lock().ok()?;
+        Some(guard.enqueue(session_id, text))
+    }
+
+    /// Pops the next queued follow-up prompt for `session_id`, if any.
+    pub fn pop_next_prompt(session_id: &str) -> Option<QueuedPrompt> {
+        let mut guard = prompt_queue().lock().ok()?;
+        guard.pop_next(session_id)
+    }
+
+    /// Clears all queued follow-up prompts for `session_id`.
+    pub fn clear_prompt_queue(session_id: &str) {
+        if let Ok(mut guard) = prompt_queue().lock() {
+            guard.clear_session(session_id);
+        }
+    }
+
+    /// Rewinds a session by forking at an optional `message_id` when supported by the agent.
+    pub fn rewind_via_fork(
+        server_key: &str,
+        cwd: &Path,
+        session_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<SessionForkResult, String> {
+        let proc_ref = pool()
+            .get(server_key, cwd)
+            .ok_or_else(|| "ACP process is not running".to_owned())?;
+        proc_ref
+            .rewind_via_fork(session_id, message_id)
+            .map_err(|err| err.to_string())
     }
 
     /// Forwards user-authored prompt blocks verbatim to an active ACP session.
@@ -219,4 +370,8 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{cancel, open_session, pool, send_prompt, shutdown_server};
+pub use native::{
+    board_summary, cancel, capabilities, children_of, clear_prompt_queue, clear_wire_log,
+    enqueue_prompt, open_session, pool, pop_next_prompt, rewind_via_fork, send_prompt,
+    shutdown_server, wire_log_snapshot, zero_injection_report,
+};

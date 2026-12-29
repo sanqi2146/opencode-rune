@@ -532,7 +532,13 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     let cancel = crate::widgets::button(t!("common.cancel"), ButtonVariant::Neutral).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| close(s, tx)).build(k).key("dialog-server-cancel");
     let submit = crate::widgets::button(submit_label, ButtonVariant::Contrast).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| submit_form(s, tx)).build(k).key("dialog-server-submit");
     let add_acp_btn = (state.target == Target::Add).then(|| {
-        crate::widgets::button("Add Antigravity (agy acp)", ButtonVariant::Neutral)
+        let agy_ready = super::acp::is_antigravity_cli_available();
+        let label = if agy_ready {
+            "Add Antigravity (agy acp · Ready)"
+        } else {
+            "Add Antigravity (agy acp)"
+        };
+        let btn = crate::widgets::button(label, ButtonVariant::Neutral)
             .disabled(v.disabled)
             .on_press(|s: &mut App, tx: &mut Tx| {
                 if super::acp::add_antigravity_preset(s).is_ok() {
@@ -540,7 +546,17 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
                 }
             })
             .build(k)
-            .key("dialog-server-add-acp-antigravity")
+            .key("dialog-server-add-acp-antigravity");
+        if agy_ready {
+            btn
+        } else {
+            row().gap(6.0).center_y().child(btn).child(
+                text("agy not in PATH")
+                    .font(rune::TextStyle::new(11.0, 440.0).lh(14.0))
+                    .color(p.faint)
+                    .key("dialog-server-acp-hint"),
+            )
+        }
     });
     // The clip goes on a child: on the card it would clip the card's own shadow too.
     let card = col().w_full().clip_rounded(12.0)

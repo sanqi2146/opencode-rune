@@ -247,7 +247,7 @@ fn connection_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, server:
         Kind::Own { .. } => own_row::<H>(s, p, server, shell_key, hidden),
         Kind::Acp { command, args, .. } => {
             let cmd = if args.is_empty() { command.clone() } else { format!("{command} {}", args.join(" ")) };
-            let badge = Some(("settings-server-acp-badge", "ACP"));
+            let badge = Some(("settings-server-acp-badge", "ACP · Zero Injection"));
             col()
                 .key(format!("settings-server-row-{}", server.key))
                 .w_full()

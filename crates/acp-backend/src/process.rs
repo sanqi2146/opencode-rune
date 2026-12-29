@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufWriter};
@@ -7,29 +9,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::events::AcpEvent;
+use crate::os_proc::ProcessTreeGuard;
 use crate::preset::{AcpPreset, PresetError};
 use crate::protocol::{
-    ClientCapabilities, ClientInfo, InitializeParams, InitializeResult, JsonRpcError,
-    JsonRpcNotification, JsonRpcRequest, METHOD_INITIALIZE, METHOD_SESSION_CANCEL,
+    AgentCapabilities, ClientCapabilities, ClientInfo, InitializeParams, InitializeResult,
+    JsonRpcError, JsonRpcNotification, JsonRpcRequest, METHOD_INITIALIZE, METHOD_SESSION_CANCEL,
     METHOD_SESSION_FORK, METHOD_SESSION_LIST, METHOD_SESSION_LOAD, METHOD_SESSION_NEW,
-    METHOD_SESSION_PROMPT, METHOD_SESSION_SET_CONFIG_OPTION, METHOD_SESSION_SET_MODE,
-    METHOD_SESSION_SET_MODEL, PermissionOutcome, PermissionRequestParams, RequestId,
-    SessionCancelParams, SessionForkParams, SessionForkResult, SessionListParams,
+    METHOD_SESSION_PROMPT, METHOD_SESSION_RESUME, METHOD_SESSION_SET_CONFIG_OPTION,
+    METHOD_SESSION_SET_MODE, METHOD_SESSION_SET_MODEL, PermissionOutcome, PermissionRequestParams,
+    RequestId, SessionCancelParams, SessionForkParams, SessionForkResult, SessionListParams,
     SessionListResult, SessionLoadParams, SessionLoadResult, SessionNewParams, SessionNewResult,
-    SessionPromptParams, SessionPromptResult, SessionSetConfigOptionParams, SessionSetModeParams,
-    SessionSetModelParams, validate_prompt_payload,
+    SessionOpenStrategy, SessionPromptParams, SessionPromptResult, SessionResumeParams,
+    SessionResumeResult, SessionSetConfigOptionParams, SessionSetModeParams, SessionSetModelParams,
+    validate_prompt_payload,
 };
 use crate::transport::{
-    PendingMap, SharedWriter, fail_all_pending, join_thread, remove_pending, spawn_reader_thread,
-    spawn_stderr_thread, write_json_message,
+    PendingMap, PendingStartedMap, ReaderContext, SharedWriter, fail_all_pending, join_thread,
+    remove_pending, spawn_reader_thread, spawn_stderr_thread, write_json_message,
 };
+use crate::wire_log::{WireLogBuffer, WireLogEntry, ZeroInjectionReport};
 
 const DEFAULT_PROTOCOL_VERSION: u32 = 1;
 
@@ -50,6 +55,7 @@ pub enum AcpError {
     Rpc(JsonRpcError),
     Preset(PresetError),
     InvalidParams(String),
+    UnsupportedCapability(String),
     ChannelClosed,
     Timeout(String),
     ProcessExited(String),
@@ -64,6 +70,7 @@ impl fmt::Display for AcpError {
             Self::Rpc(err) => write!(f, "{err}"),
             Self::Preset(err) => write!(f, "{err}"),
             Self::InvalidParams(msg) => write!(f, "invalid ACP params: {msg}"),
+            Self::UnsupportedCapability(msg) => write!(f, "unsupported ACP capability: {msg}"),
             Self::ChannelClosed => f.write_str("ACP response channel closed"),
             Self::Timeout(method) => write!(f, "ACP request timed out: {method}"),
             Self::ProcessExited(reason) => write!(f, "ACP process exited: {reason}"),
@@ -123,6 +130,10 @@ pub struct AcpProcess {
     alive: Arc<AtomicBool>,
     writer: SharedWriter,
     pending: PendingMap,
+    pending_started: PendingStartedMap,
+    wire_log: Arc<WireLogBuffer>,
+    capabilities: Mutex<AgentCapabilities>,
+    os_guard: ProcessTreeGuard,
     child: Mutex<Option<Child>>,
     on_event: Option<EventHandler>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
@@ -147,8 +158,10 @@ impl AcpProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        ProcessTreeGuard::configure_command(&mut command);
 
         let mut child = command.spawn()?;
+        let os_guard = ProcessTreeGuard::adopt(&child);
         let stdin = child
             .stdin
             .take()
@@ -161,16 +174,20 @@ impl AcpProcess {
 
         let writer: SharedWriter = Arc::new(Mutex::new(Some(BufWriter::new(stdin))));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_started: PendingStartedMap = Arc::new(Mutex::new(HashMap::new()));
+        let wire_log = Arc::new(WireLogBuffer::default_buffer());
         let alive = Arc::new(AtomicBool::new(true));
 
-        let reader_thread = spawn_reader_thread(
-            stdout,
-            Arc::clone(&writer),
-            Arc::clone(&pending),
-            Arc::clone(&alive),
-            on_event.clone(),
+        let reader_ctx = ReaderContext {
+            writer: Arc::clone(&writer),
+            pending: Arc::clone(&pending),
+            pending_started: Arc::clone(&pending_started),
+            wire_log: Arc::clone(&wire_log),
+            alive: Arc::clone(&alive),
+            on_event: on_event.clone(),
             on_permission,
-        )?;
+        };
+        let reader_thread = spawn_reader_thread(stdout, reader_ctx)?;
 
         let stderr_thread = match stderr {
             Some(err_pipe) => Some(spawn_stderr_thread(err_pipe, on_event.clone())?),
@@ -186,6 +203,10 @@ impl AcpProcess {
             alive,
             writer,
             pending,
+            pending_started,
+            wire_log,
+            capabilities: Mutex::new(AgentCapabilities::default()),
+            os_guard,
             child: Mutex::new(Some(child)),
             on_event,
             reader_thread: Mutex::new(Some(reader_thread)),
@@ -208,13 +229,38 @@ impl AcpProcess {
         self.alive.load(Ordering::Acquire)
     }
 
+    #[must_use]
+    pub fn capabilities(&self) -> AgentCapabilities {
+        self.capabilities
+            .lock()
+            .map_or_else(|_| AgentCapabilities::default(), |c| c.clone())
+    }
+
+    #[must_use]
+    pub fn wire_log_snapshot(&self) -> Vec<WireLogEntry> {
+        self.wire_log.snapshot()
+    }
+
+    pub fn clear_wire_log(&self) {
+        self.wire_log.clear();
+    }
+
+    #[must_use]
+    pub fn zero_injection_report(&self) -> ZeroInjectionReport {
+        ZeroInjectionReport::from_preset(&self.preset)
+    }
+
     pub fn initialize(&self) -> Result<InitializeResult, AcpError> {
         let params = InitializeParams {
             protocol_version: DEFAULT_PROTOCOL_VERSION,
             client_capabilities: ClientCapabilities::default(),
             client_info: self.client_info.clone(),
         };
-        self.call_typed(METHOD_INITIALIZE, &params)
+        let result: InitializeResult = self.call_typed(METHOD_INITIALIZE, &params)?;
+        if let Ok(mut caps) = self.capabilities.lock() {
+            *caps = result.agent_capabilities.clone();
+        }
+        Ok(result)
     }
 
     pub fn session_new(&self, params: SessionNewParams) -> Result<SessionNewResult, AcpError> {
@@ -225,8 +271,64 @@ impl AcpProcess {
         self.call_typed(METHOD_SESSION_LOAD, &params)
     }
 
+    pub fn session_resume(
+        &self,
+        params: SessionResumeParams,
+    ) -> Result<SessionResumeResult, AcpError> {
+        self.call_typed(METHOD_SESSION_RESUME, &params)
+    }
+
+    /// Open an existing session or start a new one strictly following negotiated capabilities.
+    pub fn open_session_smart(
+        &self,
+        session_id: Option<&str>,
+        cwd: impl Into<String>,
+    ) -> Result<SessionNewResult, AcpError> {
+        let cwd_str = cwd.into();
+        let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) else {
+            return self.session_new(SessionNewParams::new(cwd_str));
+        };
+        match self.capabilities().open_strategy() {
+            SessionOpenStrategy::ResumeHotAttach => {
+                let res = self.session_resume(SessionResumeParams::new(sid, cwd_str))?;
+                Ok(SessionNewResult {
+                    session_id: res.session_id.unwrap_or_else(|| sid.to_owned()),
+                    modes: res.modes,
+                    models: res.models,
+                    config_options: res.config_options,
+                })
+            }
+            SessionOpenStrategy::LoadWithReplay => {
+                let res = self.session_load(SessionLoadParams::new(sid, cwd_str))?;
+                Ok(SessionNewResult {
+                    session_id: res.session_id.unwrap_or_else(|| sid.to_owned()),
+                    modes: res.modes,
+                    models: res.models,
+                    config_options: res.config_options,
+                })
+            }
+            SessionOpenStrategy::NewOnly => self.session_new(SessionNewParams::new(cwd_str)),
+        }
+    }
+
     pub fn session_fork(&self, params: SessionForkParams) -> Result<SessionForkResult, AcpError> {
         self.call_typed(METHOD_SESSION_FORK, &params)
+    }
+
+    /// Rewind a session by forking from an optional `message_id` when supported by the agent.
+    pub fn rewind_via_fork(
+        &self,
+        session_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<SessionForkResult, AcpError> {
+        if !self.capabilities().fork_session {
+            return Err(AcpError::UnsupportedCapability(
+                "agent does not advertise fork_session capability".to_owned(),
+            ));
+        }
+        let mut params = SessionForkParams::new(session_id, self.cwd.to_string_lossy().into_owned());
+        params.message_id = message_id.map(str::to_owned);
+        self.session_fork(params)
     }
 
     pub fn session_list(&self, params: SessionListParams) -> Result<SessionListResult, AcpError> {
@@ -291,21 +393,24 @@ impl AcpProcess {
                 .map_err(|_| AcpError::Protocol("pending map lock poisoned".to_owned()))?;
             map.insert(id, tx);
         }
+        if let Ok(mut started) = self.pending_started.lock() {
+            started.insert(id, Instant::now());
+        }
 
         let msg = JsonRpcRequest::new(RequestId::Number(id), method, Some(params));
-        if let Err(err) = write_json_message(&self.writer, &msg) {
-            remove_pending(&self.pending, id);
+        if let Err(err) = write_json_message(&self.writer, &self.wire_log, Some(method), &msg) {
+            remove_pending(&self.pending, &self.pending_started, id);
             return Err(err);
         }
 
         match rx.recv_timeout(self.request_timeout) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
-                remove_pending(&self.pending, id);
+                remove_pending(&self.pending, &self.pending_started, id);
                 Err(AcpError::Timeout(method.to_owned()))
             }
             Err(RecvTimeoutError::Disconnected) => {
-                remove_pending(&self.pending, id);
+                remove_pending(&self.pending, &self.pending_started, id);
                 Err(AcpError::ChannelClosed)
             }
         }
@@ -317,10 +422,10 @@ impl AcpProcess {
             return Err(AcpError::ProcessExited("process is not running".to_owned()));
         }
         let msg = JsonRpcNotification::new(method, Some(params));
-        write_json_message(&self.writer, &msg)
+        write_json_message(&self.writer, &self.wire_log, Some(method), &msg)
     }
 
-    /// Cleanly close stdin, terminate the child if still running, and join reader threads.
+    /// Cleanly close stdin, terminate the OS process tree if running, and join reader threads.
     pub fn shutdown(&self) -> Result<(), AcpError> {
         self.alive.store(false, Ordering::Release);
 
@@ -328,7 +433,8 @@ impl AcpProcess {
             guard.take();
         }
 
-        fail_all_pending(&self.pending, "process shutdown requested");
+        fail_all_pending(&self.pending, &self.pending_started, "process shutdown requested");
+        self.os_guard.terminate();
 
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()

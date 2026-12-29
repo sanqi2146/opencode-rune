@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -9,6 +11,27 @@ use serde::{Deserialize, Serialize};
 use crate::process::AcpError;
 use crate::protocol::SessionSummary;
 
+/// Lifecycle run state recorded locally for an ACP session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionRunState {
+    #[default]
+    Idle,
+    Running,
+    WaitingForApproval,
+    Errored,
+    Interrupted,
+}
+
+/// Aggregate session counts grouped by [`SessionRunState`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBoardSummary {
+    pub idle: usize,
+    pub running: usize,
+    pub waiting_for_approval: usize,
+    pub errored: usize,
+    pub interrupted: usize,
+}
+
 /// Lightweight local metadata record for an ACP session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIndexEntry {
@@ -17,6 +40,10 @@ pub struct SessionIndexEntry {
     pub cwd: String,
     pub updated_at: u64,
     pub server_key: String,
+    #[serde(default)]
+    pub status: SessionRunState,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
 }
 
 /// Local JSON-backed session metadata index with atomic persistence.
@@ -117,6 +144,46 @@ impl SessionIndex {
         Some(self.entries.remove(pos))
     }
 
+    /// Mark orphaned `Running` or `WaitingForApproval` sessions as `Interrupted` on startup.
+    pub fn reconcile_orphaned_running(&mut self) -> usize {
+        let mut repaired = 0;
+        for entry in &mut self.entries {
+            if matches!(
+                entry.status,
+                SessionRunState::Running | SessionRunState::WaitingForApproval
+            ) {
+                entry.status = SessionRunState::Interrupted;
+                repaired += 1;
+            }
+        }
+        repaired
+    }
+
+    /// Return aggregate session counts across all [`SessionRunState`] variants.
+    #[must_use]
+    pub fn board_summary(&self) -> SessionBoardSummary {
+        let mut summary = SessionBoardSummary::default();
+        for entry in &self.entries {
+            match entry.status {
+                SessionRunState::Idle => summary.idle += 1,
+                SessionRunState::Running => summary.running += 1,
+                SessionRunState::WaitingForApproval => summary.waiting_for_approval += 1,
+                SessionRunState::Errored => summary.errored += 1,
+                SessionRunState::Interrupted => summary.interrupted += 1,
+            }
+        }
+        summary
+    }
+
+    /// List child sessions whose `parent_session_id` matches the given session ID.
+    #[must_use]
+    pub fn children_of(&self, parent_session_id: &str) -> Vec<&SessionIndexEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.parent_session_id.as_deref() == Some(parent_session_id))
+            .collect()
+    }
+
     /// Merge remote `session/list` summaries into this index, deduplicating by
     /// `(server_key, session_id)`.
     pub fn merge_remote_list(&mut self, server_key: &str, remote: &[SessionSummary]) {
@@ -164,6 +231,8 @@ impl SessionIndex {
                             cwd: summary.cwd.clone().unwrap_or_default(),
                             updated_at: parsed_ts,
                             server_key: server_key.to_owned(),
+                            status: SessionRunState::Idle,
+                            parent_session_id: None,
                         },
                     );
                 }
