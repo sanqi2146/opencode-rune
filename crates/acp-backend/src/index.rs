@@ -257,7 +257,7 @@ pub fn parse_remote_timestamp(raw: &str) -> Option<u64> {
 
 fn parse_iso8601_utc_secs(s: &str) -> Option<u64> {
     let bytes = s.as_bytes();
-    if bytes.len() < 19 {
+    if !s.is_ascii() || bytes.len() < 19 {
         return None;
     }
     if bytes.get(4) != Some(&b'-')
@@ -269,7 +269,7 @@ fn parse_iso8601_utc_secs(s: &str) -> Option<u64> {
         return None;
     }
 
-    let year = parse_ascii_digits(&s[0..4])? as i64;
+    let year = i64::from(parse_ascii_digits(&s[0..4])?);
     let month = parse_ascii_digits(&s[5..7])?;
     let day = parse_ascii_digits(&s[8..10])?;
     let hour = parse_ascii_digits(&s[11..13])?;
@@ -311,8 +311,8 @@ fn parse_iso8601_utc_secs(s: &str) -> Option<u64> {
         } else {
             return None;
         };
-        let off_h = parse_ascii_digits(off_h_str)? as i64;
-        let off_m = parse_ascii_digits(off_m_str)? as i64;
+        let off_h = i64::from(parse_ascii_digits(off_h_str)?);
+        let off_m = i64::from(parse_ascii_digits(off_m_str)?);
         if off_h > 23 || off_m > 59 {
             return None;
         }

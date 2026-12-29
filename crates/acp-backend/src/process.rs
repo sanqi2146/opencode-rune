@@ -437,7 +437,11 @@ impl AcpProcess {
         validate_prompt_payload(&params).map_err(AcpError::InvalidParams)?;
         let session_id = params.session_id.clone();
         let value = serde_json::to_value(&params)?;
-        let (id, rx) = self.send_request(METHOD_SESSION_PROMPT, value)?;
+        let (id, rx) = self.send_request(
+            METHOD_SESSION_PROMPT,
+            value,
+            Instant::now() + self.request_timeout,
+        )?;
 
         let raw = match self.prompt_timeout {
             None => match rx.recv() {
@@ -520,12 +524,25 @@ impl AcpProcess {
         params: Value,
         response_timeout: Option<Duration>,
     ) -> Result<Value, AcpError> {
-        let (id, rx) = self.send_request(method, params)?;
-        let waited = match response_timeout {
-            Some(dur) => rx.recv_timeout(dur).map_err(|err| match err {
-                RecvTimeoutError::Timeout => AcpError::Timeout(method.to_owned()),
-                RecvTimeoutError::Disconnected => AcpError::ChannelClosed,
-            }),
+        let now = Instant::now();
+        let deadline = response_timeout.map(|dur| now + dur);
+        let write_deadline = match response_timeout {
+            Some(dur) => now + self.request_timeout.min(dur),
+            None => now + self.request_timeout,
+        };
+        let (id, rx) = self.send_request(method, params, write_deadline)?;
+        let waited = match deadline {
+            Some(end) => {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err(AcpError::Timeout(method.to_owned()))
+                } else {
+                    rx.recv_timeout(remaining).map_err(|err| match err {
+                        RecvTimeoutError::Timeout => AcpError::Timeout(method.to_owned()),
+                        RecvTimeoutError::Disconnected => AcpError::ChannelClosed,
+                    })
+                }
+            }
             None => rx.recv().map_err(|_| AcpError::ChannelClosed),
         };
         match waited {
@@ -595,6 +612,7 @@ impl AcpProcess {
         &self,
         method: &str,
         params: Value,
+        write_deadline: Instant,
     ) -> Result<(u64, Receiver<Result<Value, AcpError>>), AcpError> {
         if !self.is_alive() {
             return Err(AcpError::ProcessExited("process is not running".to_owned()));
@@ -614,9 +632,8 @@ impl AcpProcess {
         }
 
         let msg = JsonRpcRequest::new(RequestId::Number(id), method, Some(params));
-        let deadline = Instant::now() + self.request_timeout;
         if let Err(err) =
-            write_json_message_with_deadline(&self.writer, Some(method), &msg, deadline)
+            write_json_message_with_deadline(&self.writer, Some(method), &msg, write_deadline)
         {
             remove_pending(&self.pending, &self.pending_started, id);
             if matches!(err, AcpError::Timeout(_)) {

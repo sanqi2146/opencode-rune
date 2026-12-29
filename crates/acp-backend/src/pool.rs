@@ -75,6 +75,7 @@ impl AcpPool {
             cwd: key.cwd.clone(),
             client_info: self.client_info.clone(),
             request_timeout: self.request_timeout,
+            prompt_timeout: None,
         };
         let spawned = Arc::new(AcpProcess::spawn(config, on_event, on_permission)?);
 
