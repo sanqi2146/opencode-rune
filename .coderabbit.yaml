@@ -1,0 +1,60 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "zh-CN"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    incremental_reviews: true
+    base_branches:
+      - "dev"
+      - "feat/.*"
+
+  path_filters:
+    - "!Cargo.lock"
+    - "!vendor/**"
+    - "!crates/opencode-plugin-spec/src/generated/**"
+    - "!crates/opencode-i18n/locales/**"
+
+  path_instructions:
+    - path: "crates/acp-backend/**"
+      instructions: |
+        这是双内核架构中独立隔离的通用 ACP 客户端 crate（默认预设 Antigravity `agy acp`）。
+        请重点严格审查以下 5 条合规铁律与仓库约束：
+        1. 零 Prompt 注入：`session/prompt` 仅原样透传用户输入文本与附件，绝不拼接 system prompt、规则或隐藏指令。
+        2. 零工具 / MCP 劫持：不向 `agy acp` 注册或注入任何外部工具或隐藏 MCP（`mcp_servers` 默认空数组，`ClientCapabilities` 保持最小/空）。
+        3. 零凭证接触：绝不读取 `~/.gemini` 中的 OAuth token，不篡改 API / BaseURL 环境变量，原样 spawn 官方二进制。
+        4. 纯透传权限审批：收到 `session/request_permission` 直接上抛给 UI，绝不默认注入 `--dangerously-skip-permissions`，且需拦截该启动参数。
+        5. 严格隔离：仅作为 ACP JSON-RPC 2.0 over stdio 客户端，绝不把 `agy` 当 LLM provider 接入 OpenCode agent loop。
+        6. 架构与质量：除 `os_proc.rs` 单文件带完整 `// SAFETY:` 注释的 OS 进程树清理（Win32 Job Object / Unix 进程组）外，其余模块必须 `#![forbid(unsafe_code)]`；每个 `.rs` 文件严格 <= 800 行；禁止 `#[test]`、`#[cfg(test)]`、`tests/`、`unwrap()`、`expect()`、`dbg!`、`todo!`；`wire_log.rs` 仅内存环形缓冲不落盘敏感 token。
+
+    - path: "apps/desktop/src/workspace/servers/acp.rs"
+      instructions: |
+        审查桌面端 ACP 桥接层时，确认严格遵守 5 条 ACP 合规铁律（零 prompt 注入、零 MCP/工具劫持、零 `.gemini` 凭证读取、禁默认 `--dangerously-skip-permissions`、双内核严格分叉）。
+        同时检查：不增加 `struct App` 有效字段数；native 与 `wasm32` 条件编译（`cfg`）对称完整；无 `unwrap()`、`expect()`、`dbg!`、`#[test]`；文件 <= 800 行。
+
+    - path: "crates/opencode-servers/**"
+      instructions: |
+        检查 `ServerConn::Acp` 扩展是否与原有 `Sidecar` / `Http` / `Plugin` 100% 向后兼容：
+        旧版 `server.list` JSON 必须正常反序列化；ACP 节点不触发 HTTP 401 或 `/api/info` 探测；不读取任何凭证文件。
+
+    - path: "apps/desktop/**"
+      instructions: |
+        检查最小侵入原则：不要破坏 OpenCode 原生本地/远程/配对流程；不要随意给 `struct App` 增加新字段（新状态优先放 `StateSlots` 或模块 TLS）；单文件 <= 800 行；避免引入多余上游合并冲突。
+
+    - path: "features/**"
+      instructions: |
+        检查跨 feature 零依赖原则（遵守 `scripts/arch-check.sh`）、最小侵入修改与 `ServerConn::Acp` / `ServerKind::Acp` 展示兼容性（不把 ACP 节点误判为需要 HTTP 登录的远程服务器）。
+
+    - path: ".github/workflows/fork-windows-build.yml"
+      instructions: |
+        检查该独立 fork CI workflow：
+        1. 只能使用 GitHub 标准免费 runner（`ubuntu-latest`、`windows-2025`），禁止出现 `blacksmith-*`。
+        2. 不要修改上游已有的 `.github/workflows/*.yml` 文件。
+        3. 保留 `guardrails.sh`、ACP 合规红线静态门禁、`clippy`、`wasm32` 检查与单一轻量 `release-quick` Windows x64 便携版打包。

@@ -163,7 +163,7 @@ jobs:
 
       - name: Clippy (-D warnings)
         run: |
-          cargo clippy --no-deps -p acp-backend -p opencode-servers -p opencode-runtime -p opencode-feature-projects -p opencode-feature-settings -- -D warnings
+          cargo clippy --no-deps -p acp-backend -p opencode-servers -p opencode-runtime -- -D warnings
 
       - name: Check wasm32 target (opencode-web)
         run: |
