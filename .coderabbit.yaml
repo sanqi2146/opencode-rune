@@ -11,7 +11,6 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
-    incremental_reviews: true
     base_branches:
       - "dev"
       - "feat/.*"
