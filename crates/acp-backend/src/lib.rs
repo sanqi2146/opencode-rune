@@ -20,9 +20,11 @@ pub mod queue;
 mod transport;
 pub mod wire_log;
 
-pub use discovery::{DiscoveredCli, discover_in_path, discover_local_clis};
+pub use discovery::{DiscoveredCli, discover_in_path, discover_local_clis, resolve_command_path};
 pub use events::{AcpEvent, map_notification, map_permission_request, map_url_elicitation};
-pub use index::{SessionBoardSummary, SessionIndex, SessionIndexEntry, SessionRunState};
+pub use index::{
+    SessionBoardSummary, SessionIndex, SessionIndexEntry, SessionRunState, parse_remote_timestamp,
+};
 pub use pool::{AcpPool, PoolKey};
 pub use preset::{
     AcpPreset, FORBIDDEN_LAUNCH_FLAGS, PresetError, builtin_presets, validate_launch_args,
@@ -48,5 +50,6 @@ pub use protocol::{
 };
 pub use queue::{PromptQueue, QueuedPrompt};
 pub use wire_log::{
-    DEFAULT_WIRE_LOG_CAPACITY, WireDirection, WireLogBuffer, WireLogEntry, ZeroInjectionReport,
+    DEFAULT_WIRE_LOG_CAPACITY, DEFAULT_WIRE_LOG_MAX_BYTES, DEFAULT_WIRE_LOG_MAX_FRAME_BYTES,
+    WireDirection, WireLogBuffer, WireLogEntry, ZeroInjectionReport,
 };

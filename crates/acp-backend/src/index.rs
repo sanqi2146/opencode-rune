@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -188,7 +187,6 @@ impl SessionIndex {
     /// Merge remote `session/list` summaries into this index, deduplicating by
     /// `(server_key, session_id)`.
     pub fn merge_remote_list(&mut self, server_key: &str, remote: &[SessionSummary]) {
-        let now = unix_timestamp_secs();
         let mut by_id: HashMap<String, SessionIndexEntry> = HashMap::new();
         let mut others: Vec<SessionIndexEntry> = Vec::new();
 
@@ -201,11 +199,7 @@ impl SessionIndex {
         }
 
         for summary in remote {
-            let parsed_ts = summary
-                .updated_at
-                .as_deref()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(now);
+            let parsed_ts = summary.updated_at.as_deref().and_then(parse_remote_timestamp);
 
             match by_id.get_mut(&summary.session_id) {
                 Some(existing) => {
@@ -219,8 +213,10 @@ impl SessionIndex {
                     {
                         existing.cwd = cwd.clone();
                     }
-                    if parsed_ts > existing.updated_at {
-                        existing.updated_at = parsed_ts;
+                    if let Some(ts) = parsed_ts
+                        && ts > existing.updated_at
+                    {
+                        existing.updated_at = ts;
                     }
                 }
                 None => {
@@ -230,7 +226,7 @@ impl SessionIndex {
                             session_id: summary.session_id.clone(),
                             title: summary.title.clone(),
                             cwd: summary.cwd.clone().unwrap_or_default(),
-                            updated_at: parsed_ts,
+                            updated_at: parsed_ts.unwrap_or(0),
                             server_key: server_key.to_owned(),
                             status: SessionRunState::Idle,
                             parent_session_id: None,
@@ -246,10 +242,121 @@ impl SessionIndex {
     }
 }
 
-// Standalone native crate intentionally avoids depending on `opencode-platform`.
-#[allow(clippy::disallowed_methods)]
-fn unix_timestamp_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Parse an ISO 8601 / RFC 3339 timestamp or integer Unix seconds into seconds since epoch.
+#[must_use]
+pub fn parse_remote_timestamp(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(secs) = parse_iso8601_utc_secs(trimmed) {
+        return Some(secs);
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn parse_iso8601_utc_secs(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+
+    let year = parse_ascii_digits(&s[0..4])? as i64;
+    let month = parse_ascii_digits(&s[5..7])?;
+    let day = parse_ascii_digits(&s[8..10])?;
+    let hour = parse_ascii_digits(&s[11..13])?;
+    let minute = parse_ascii_digits(&s[14..16])?;
+    let second = parse_ascii_digits(&s[17..19])?;
+
+    if !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+        || day < 1
+        || day > days_in_month(year, month)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if frac_len == 0 {
+            return None;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else {
+        let sign = match rest.as_bytes().first()? {
+            b'+' => 1_i64,
+            b'-' => -1_i64,
+            _ => return None,
+        };
+        let off = &rest[1..];
+        let (off_h_str, off_m_str) = if off.len() == 5 && off.as_bytes().get(2) == Some(&b':') {
+            (&off[0..2], &off[3..5])
+        } else if off.len() == 4 {
+            (&off[0..2], &off[2..4])
+        } else {
+            return None;
+        };
+        let off_h = parse_ascii_digits(off_h_str)? as i64;
+        let off_m = parse_ascii_digits(off_m_str)? as i64;
+        if off_h > 23 || off_m > 59 {
+            return None;
+        }
+        sign * (off_h * 3600 + off_m * 60)
+    };
+
+    let days = days_from_civil(year, month, day);
+    let local_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    let utc_secs = local_secs.checked_sub(offset_secs)?;
+    u64::try_from(utc_secs).ok()
+}
+
+fn parse_ascii_digits(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's `days_from_civil` algorithm: days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let y = year - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }

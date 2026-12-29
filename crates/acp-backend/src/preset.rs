@@ -54,15 +54,22 @@ impl AcpPreset {
     }
 
     /// Construct a custom ACP agent preset after validating launch arguments.
+    #[inline]
     pub fn custom(
         key: impl Into<String>,
         display_name: impl Into<String>,
         command: impl Into<String>,
         args: Vec<String>,
     ) -> Result<Self, PresetError> {
-        let key = key.into();
-        let command = command.into();
-        let display_name = display_name.into();
+        Self::custom_inner(key.into(), command.into(), display_name.into(), args)
+    }
+
+    fn custom_inner(
+        key: String,
+        command: String,
+        display_name: String,
+        args: Vec<String>,
+    ) -> Result<Self, PresetError> {
         if key.trim().is_empty() {
             return Err(PresetError::EmptyKey);
         }

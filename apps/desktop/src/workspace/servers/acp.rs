@@ -175,10 +175,11 @@ mod native {
     use std::time::Duration;
 
     use acp_backend::{
-        AcpError, AcpPool, AcpPreset, AcpProcess, AgentCapabilities, ClientInfo, EventHandler,
-        PermissionHandler, PromptContentBlock, PromptQueue, QueuedPrompt, SessionBoardSummary,
-        SessionForkResult, SessionIndex, SessionIndexEntry, SessionNewResult, SessionPromptParams,
-        SessionPromptResult, WireLogEntry, ZeroInjectionReport,
+        AcpError, AcpEvent, AcpPool, AcpPreset, AcpProcess, AgentCapabilities, ClientInfo,
+        EventHandler, PermissionHandler, PromptContentBlock, PromptQueue, QueuedPrompt,
+        SessionBoardSummary, SessionForkResult, SessionIndex, SessionIndexEntry, SessionNewResult,
+        SessionPromptParams, SessionPromptResult, SessionRunState, WireLogEntry,
+        ZeroInjectionReport,
     };
 
     use super::AcpServer;
@@ -227,6 +228,120 @@ mod native {
         PROMPT_QUEUE.get_or_init(|| Mutex::new(PromptQueue::new()))
     }
 
+    // Background ACP event callbacks run outside the UI thread and have no `&App` handle for
+    // `App::now_ms`, so read Unix epoch seconds directly for `SessionIndexEntry::updated_at`.
+    #[allow(clippy::disallowed_methods)]
+    fn unix_timestamp_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    fn persist_session_index(idx: &SessionIndex) {
+        if let Some(path) = session_index_path() {
+            let _ = idx.save_atomic(path);
+        }
+    }
+
+    fn upsert_session_status(
+        server_key: &str,
+        session_id: &str,
+        cwd: &str,
+        status: SessionRunState,
+        parent_session_id: Option<String>,
+    ) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let now = unix_timestamp_secs();
+        if let Ok(mut idx) = session_index().lock() {
+            let existing = idx
+                .entries_for_server(server_key)
+                .into_iter()
+                .find(|entry| entry.session_id == session_id)
+                .cloned();
+            let entry = SessionIndexEntry {
+                session_id: session_id.to_owned(),
+                title: existing.as_ref().and_then(|e| e.title.clone()),
+                cwd: if cwd.is_empty() {
+                    existing.as_ref().map_or_else(String::new, |e| e.cwd.clone())
+                } else {
+                    cwd.to_owned()
+                },
+                updated_at: now,
+                server_key: server_key.to_owned(),
+                status,
+                parent_session_id: parent_session_id
+                    .or_else(|| existing.and_then(|e| e.parent_session_id)),
+            };
+            idx.upsert(entry);
+            persist_session_index(&idx);
+        }
+    }
+
+    fn interrupt_active_sessions(server_key: &str, cwd: &str) {
+        let now = unix_timestamp_secs();
+        if let Ok(mut idx) = session_index().lock() {
+            let to_update: Vec<SessionIndexEntry> = idx
+                .entries_for_server(server_key)
+                .into_iter()
+                .filter(|entry| {
+                    entry.cwd == cwd
+                        && matches!(
+                            entry.status,
+                            SessionRunState::Running | SessionRunState::WaitingForApproval
+                        )
+                })
+                .cloned()
+                .collect();
+            if to_update.is_empty() {
+                return;
+            }
+            for mut entry in to_update {
+                entry.status = SessionRunState::Interrupted;
+                entry.updated_at = now;
+                idx.upsert(entry);
+            }
+            persist_session_index(&idx);
+        }
+    }
+
+    fn wrap_event_handler(
+        server_key: String,
+        cwd: String,
+        downstream: Option<EventHandler>,
+    ) -> EventHandler {
+        Arc::new(move |event: AcpEvent| {
+            match &event {
+                AcpEvent::PermissionRequested { params, .. } => {
+                    upsert_session_status(
+                        &server_key,
+                        &params.session_id,
+                        &cwd,
+                        SessionRunState::WaitingForApproval,
+                        None,
+                    );
+                }
+                AcpEvent::TurnCompleted { session_id, .. } => {
+                    upsert_session_status(
+                        &server_key,
+                        session_id,
+                        &cwd,
+                        SessionRunState::Idle,
+                        None,
+                    );
+                }
+                AcpEvent::ProcessExited { .. } => {
+                    interrupt_active_sessions(&server_key, &cwd);
+                }
+                _ => {}
+            }
+            if let Some(handler) = &downstream {
+                handler(event);
+            }
+        })
+    }
+
     fn to_preset(server: &AcpServer) -> Result<AcpPreset, AcpError> {
         let preset = AcpPreset::custom(
             server.key.clone(),
@@ -247,10 +362,18 @@ mod native {
         on_permission: Option<PermissionHandler>,
     ) -> Result<(Arc<AcpProcess>, SessionNewResult), AcpError> {
         let preset = to_preset(server)?;
-        let proc_ref = pool().get_or_spawn(preset, cwd.clone(), on_event, on_permission)?;
-        let _ = proc_ref.initialize()?;
         let cwd_str = cwd.to_string_lossy().into_owned();
-        let created = proc_ref.open_session_smart(session_id, cwd_str)?;
+        let wrapped_event = wrap_event_handler(server.key.clone(), cwd_str.clone(), on_event);
+        let proc_ref = pool().get_or_spawn(preset, cwd, Some(wrapped_event), on_permission)?;
+        let _ = proc_ref.initialize()?;
+        let created = proc_ref.open_session_smart(session_id, cwd_str.clone())?;
+        upsert_session_status(
+            &server.key,
+            &created.session_id,
+            &cwd_str,
+            SessionRunState::Idle,
+            None,
+        );
         Ok((proc_ref, created))
     }
 
@@ -334,9 +457,18 @@ mod native {
         let proc_ref = pool()
             .get(server_key, cwd)
             .ok_or_else(|| "ACP process is not running".to_owned())?;
-        proc_ref
+        let forked = proc_ref
             .rewind_via_fork(session_id, message_id)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        upsert_session_status(
+            server_key,
+            &forked.session_id,
+            &cwd_str,
+            SessionRunState::Idle,
+            Some(session_id.to_owned()),
+        );
+        Ok(forked)
     }
 
     /// Forwards user-authored prompt blocks verbatim to an active ACP session.
@@ -346,13 +478,23 @@ mod native {
         session_id: impl Into<String>,
         prompt: Vec<PromptContentBlock>,
     ) -> Result<SessionPromptResult, AcpError> {
+        let session_id = session_id.into();
+        let cwd_str = cwd.to_string_lossy().into_owned();
         let proc_ref = pool()
             .get(server_key, cwd)
             .ok_or_else(|| AcpError::ProcessExited("ACP process is not running".to_owned()))?;
-        proc_ref.session_prompt(SessionPromptParams {
-            session_id: session_id.into(),
+        upsert_session_status(server_key, &session_id, &cwd_str, SessionRunState::Running, None);
+        let result = proc_ref.session_prompt(SessionPromptParams {
+            session_id: session_id.clone(),
             prompt,
-        })
+        });
+        let next_status = if result.is_ok() {
+            SessionRunState::Idle
+        } else {
+            SessionRunState::Errored
+        };
+        upsert_session_status(server_key, &session_id, &cwd_str, next_status, None);
+        result
     }
 
     /// Sends a cooperative `session/cancel` notification for an active ACP session.

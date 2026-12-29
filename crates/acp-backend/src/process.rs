@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{self, BufWriter};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::discovery::resolve_command_path;
 use crate::events::AcpEvent;
 use crate::os_proc::ProcessTreeGuard;
 use crate::preset::{AcpPreset, PresetError};
@@ -31,12 +32,15 @@ use crate::protocol::{
     validate_prompt_payload,
 };
 use crate::transport::{
-    PendingMap, PendingStartedMap, ReaderContext, SharedWriter, fail_all_pending, join_thread,
-    remove_pending, spawn_reader_thread, spawn_stderr_thread, write_json_message,
+    PendingMap, PendingPermissions, PendingStartedMap, ReaderContext, SharedWriter,
+    clear_pending_permissions, close_writer, fail_all_pending, join_thread, remove_pending,
+    spawn_reader_thread, spawn_stderr_thread, spawn_writer_thread,
+    write_json_message_with_deadline,
 };
 use crate::wire_log::{WireLogBuffer, WireLogEntry, ZeroInjectionReport};
 
 const DEFAULT_PROTOCOL_VERSION: u32 = 1;
+const PROMPT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// Callback invoked for normalized ACP events emitted by a child process.
 pub type EventHandler = Arc<dyn Fn(AcpEvent) + Send + Sync>;
@@ -106,6 +110,8 @@ pub struct AcpClientConfig {
     pub cwd: PathBuf,
     pub client_info: ClientInfo,
     pub request_timeout: Duration,
+    /// Optional timeout applied to `session/prompt` responses (`None` waits until completion).
+    pub prompt_timeout: Option<Duration>,
 }
 
 impl AcpClientConfig {
@@ -116,6 +122,46 @@ impl AcpClientConfig {
             cwd,
             client_info,
             request_timeout: Duration::from_secs(60),
+            prompt_timeout: None,
+        }
+    }
+}
+
+struct SpawnCleanupGuard {
+    alive: Arc<AtomicBool>,
+    child: Option<Child>,
+    os_guard: Option<ProcessTreeGuard>,
+    writer: Option<SharedWriter>,
+    reader_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    writer_thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for SpawnCleanupGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(os_guard) = self.os_guard.take() {
+            os_guard.terminate();
+            drop(os_guard);
+        }
+        if let Some(mut child) = self.child.take() {
+            if let Ok(None) = child.try_wait() {
+                drop(child.kill());
+            }
+            drop(child.wait());
+        }
+        if let Some(writer) = self.writer.take() {
+            close_writer(&writer);
+        }
+        for slot in [
+            self.reader_thread.take(),
+            self.stderr_thread.take(),
+            self.writer_thread.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            drop(slot.join());
         }
     }
 }
@@ -126,11 +172,13 @@ pub struct AcpProcess {
     cwd: PathBuf,
     client_info: ClientInfo,
     request_timeout: Duration,
+    prompt_timeout: Option<Duration>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     writer: SharedWriter,
     pending: PendingMap,
     pending_started: PendingStartedMap,
+    pending_permissions: PendingPermissions,
     wire_log: Arc<WireLogBuffer>,
     capabilities: Mutex<AgentCapabilities>,
     os_guard: ProcessTreeGuard,
@@ -138,6 +186,7 @@ pub struct AcpProcess {
     on_event: Option<EventHandler>,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
     stderr_thread: Mutex<Option<JoinHandle<()>>>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl AcpProcess {
@@ -151,7 +200,9 @@ impl AcpProcess {
     ) -> Result<Self, AcpError> {
         config.preset.validate()?;
 
-        let mut command = Command::new(&config.preset.command);
+        let program = resolve_command_path(&config.preset.command)
+            .unwrap_or_else(|| PathBuf::from(&config.preset.command));
+        let mut command = Command::new(&program);
         command
             .args(&config.preset.args)
             .current_dir(&config.cwd)
@@ -160,57 +211,100 @@ impl AcpProcess {
             .stderr(Stdio::piped());
         ProcessTreeGuard::configure_command(&mut command);
 
-        let mut child = command.spawn()?;
-        let os_guard = ProcessTreeGuard::adopt(&child);
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AcpError::Protocol("child stdin pipe unavailable".to_owned()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AcpError::Protocol("child stdout pipe unavailable".to_owned()))?;
-        let stderr = child.stderr.take();
+        let child = command.spawn()?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let mut cleanup = SpawnCleanupGuard {
+            alive: Arc::clone(&alive),
+            child: Some(child),
+            os_guard: None,
+            writer: None,
+            reader_thread: None,
+            stderr_thread: None,
+            writer_thread: None,
+        };
 
-        let writer: SharedWriter = Arc::new(Mutex::new(Some(BufWriter::new(stdin))));
+        let os_guard = match cleanup.child.as_ref() {
+            Some(c) => ProcessTreeGuard::adopt(c)?,
+            None => return Err(AcpError::Protocol("spawned child missing".to_owned())),
+        };
+        cleanup.os_guard = Some(os_guard);
+
+        let (stdin, stdout, stderr) = match cleanup.child.as_mut() {
+            Some(c) => (
+                c.stdin
+                    .take()
+                    .ok_or_else(|| AcpError::Protocol("child stdin pipe unavailable".to_owned()))?,
+                c.stdout
+                    .take()
+                    .ok_or_else(|| AcpError::Protocol("child stdout pipe unavailable".to_owned()))?,
+                c.stderr.take(),
+            ),
+            None => return Err(AcpError::Protocol("spawned child missing".to_owned())),
+        };
+
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let pending_started: PendingStartedMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_permissions: PendingPermissions = Arc::new(Mutex::new(HashSet::new()));
         let wire_log = Arc::new(WireLogBuffer::default_buffer());
-        let alive = Arc::new(AtomicBool::new(true));
+
+        let (writer, writer_thread) = spawn_writer_thread(stdin, Arc::clone(&wire_log))?;
+        cleanup.writer = Some(Arc::clone(&writer));
+        cleanup.writer_thread = Some(writer_thread);
 
         let reader_ctx = ReaderContext {
             writer: Arc::clone(&writer),
             pending: Arc::clone(&pending),
             pending_started: Arc::clone(&pending_started),
+            pending_permissions: Arc::clone(&pending_permissions),
             wire_log: Arc::clone(&wire_log),
             alive: Arc::clone(&alive),
             on_event: on_event.clone(),
             on_permission,
         };
         let reader_thread = spawn_reader_thread(stdout, reader_ctx)?;
+        cleanup.reader_thread = Some(reader_thread);
 
         let stderr_thread = match stderr {
-            Some(err_pipe) => Some(spawn_stderr_thread(err_pipe, on_event.clone())?),
+            Some(err_pipe) => {
+                let handle = spawn_stderr_thread(err_pipe, on_event.clone())?;
+                cleanup.stderr_thread = Some(handle);
+                cleanup.stderr_thread.take()
+            }
             None => None,
         };
+
+        let child = cleanup.child.take();
+        let os_guard = cleanup
+            .os_guard
+            .take()
+            .ok_or_else(|| AcpError::Protocol("process tree guard missing".to_owned()))?;
+        let writer = cleanup
+            .writer
+            .take()
+            .ok_or_else(|| AcpError::Protocol("stdin writer missing".to_owned()))?;
+        let reader_thread = cleanup.reader_thread.take();
+        let writer_thread = cleanup.writer_thread.take();
 
         Ok(Self {
             preset: config.preset,
             cwd: config.cwd,
             client_info: config.client_info,
             request_timeout: config.request_timeout,
+            prompt_timeout: config.prompt_timeout,
             next_id: AtomicU64::new(1),
             alive,
             writer,
             pending,
             pending_started,
+            pending_permissions,
             wire_log,
             capabilities: Mutex::new(AgentCapabilities::default()),
             os_guard,
-            child: Mutex::new(Some(child)),
+            child: Mutex::new(child),
             on_event,
-            reader_thread: Mutex::new(Some(reader_thread)),
+            reader_thread: Mutex::new(reader_thread),
             stderr_thread: Mutex::new(stderr_thread),
+            writer_thread: Mutex::new(writer_thread),
         })
     }
 
@@ -321,7 +415,7 @@ impl AcpProcess {
         session_id: &str,
         message_id: Option<&str>,
     ) -> Result<SessionForkResult, AcpError> {
-        if !self.capabilities().fork_session {
+        if !self.capabilities().supports_fork_session() {
             return Err(AcpError::UnsupportedCapability(
                 "agent does not advertise fork_session capability".to_owned(),
             ));
@@ -342,7 +436,43 @@ impl AcpProcess {
     ) -> Result<SessionPromptResult, AcpError> {
         validate_prompt_payload(&params).map_err(AcpError::InvalidParams)?;
         let session_id = params.session_id.clone();
-        let result: SessionPromptResult = self.call_typed(METHOD_SESSION_PROMPT, &params)?;
+        let value = serde_json::to_value(&params)?;
+        let (id, rx) = self.send_request(METHOD_SESSION_PROMPT, value)?;
+
+        let raw = match self.prompt_timeout {
+            None => match rx.recv() {
+                Ok(res) => res?,
+                Err(_) => {
+                    remove_pending(&self.pending, &self.pending_started, id);
+                    return Err(AcpError::ChannelClosed);
+                }
+            },
+            Some(dur) => match rx.recv_timeout(dur) {
+                Ok(res) => res?,
+                Err(RecvTimeoutError::Disconnected) => {
+                    remove_pending(&self.pending, &self.pending_started, id);
+                    return Err(AcpError::ChannelClosed);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    drop(self.session_cancel(&session_id));
+                    match rx.recv_timeout(PROMPT_CANCEL_GRACE) {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            remove_pending(&self.pending, &self.pending_started, id);
+                            if let Some(handler) = &self.on_event {
+                                handler(AcpEvent::TurnCompleted {
+                                    session_id,
+                                    stop_reason: Some("timeout_cancelled".to_owned()),
+                                });
+                            }
+                            return Err(AcpError::Timeout(METHOD_SESSION_PROMPT.to_owned()));
+                        }
+                    }
+                }
+            },
+        };
+
+        let result: SessionPromptResult = serde_json::from_value(raw)?;
         if let Some(handler) = &self.on_event {
             handler(AcpEvent::TurnCompleted {
                 session_id,
@@ -378,8 +508,94 @@ impl AcpProcess {
         self.request(METHOD_SESSION_SET_CONFIG_OPTION, value)
     }
 
-    /// Send a JSON-RPC request and wait for its correlated response.
+    /// Send a JSON-RPC request and wait up to `self.request_timeout` for its response.
     pub fn request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
+        self.request_with_timeout(method, params, Some(self.request_timeout))
+    }
+
+    /// Send a JSON-RPC request with an explicit response wait timeout (`None` waits until done).
+    pub fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        response_timeout: Option<Duration>,
+    ) -> Result<Value, AcpError> {
+        let (id, rx) = self.send_request(method, params)?;
+        let waited = match response_timeout {
+            Some(dur) => rx.recv_timeout(dur).map_err(|err| match err {
+                RecvTimeoutError::Timeout => AcpError::Timeout(method.to_owned()),
+                RecvTimeoutError::Disconnected => AcpError::ChannelClosed,
+            }),
+            None => rx.recv().map_err(|_| AcpError::ChannelClosed),
+        };
+        match waited {
+            Ok(result) => result,
+            Err(err) => {
+                remove_pending(&self.pending, &self.pending_started, id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Send a JSON-RPC notification without waiting for a response.
+    pub fn notify(&self, method: &str, params: Value) -> Result<(), AcpError> {
+        if !self.is_alive() {
+            return Err(AcpError::ProcessExited("process is not running".to_owned()));
+        }
+        let msg = JsonRpcNotification::new(method, Some(params));
+        let deadline = Instant::now() + self.request_timeout;
+        let res = write_json_message_with_deadline(&self.writer, Some(method), &msg, deadline);
+        if matches!(res, Err(AcpError::Timeout(_))) {
+            drop(self.shutdown());
+        }
+        res
+    }
+
+    /// Cleanly terminate the process tree, close writer, and join all background threads.
+    pub fn shutdown(&self) -> Result<(), AcpError> {
+        self.alive.store(false, Ordering::Release);
+        clear_pending_permissions(&self.pending_permissions);
+        fail_all_pending(
+            &self.pending,
+            &self.pending_started,
+            "process shutdown requested",
+        );
+
+        self.os_guard.terminate();
+
+        let mut wait_err: Option<AcpError> = None;
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            if let Ok(None) = child.try_wait()
+                && let Err(err) = child.kill()
+                && err.kind() != io::ErrorKind::InvalidInput
+            {
+                wait_err = Some(AcpError::Io(err));
+            }
+            if let Err(err) = child.wait()
+                && wait_err.is_none()
+            {
+                wait_err = Some(AcpError::Io(err));
+            }
+        }
+
+        close_writer(&self.writer);
+        join_thread(&self.reader_thread);
+        join_thread(&self.stderr_thread);
+        join_thread(&self.writer_thread);
+
+        match wait_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, Receiver<Result<Value, AcpError>>), AcpError> {
         if !self.is_alive() {
             return Err(AcpError::ProcessExited("process is not running".to_owned()));
         }
@@ -398,61 +614,17 @@ impl AcpProcess {
         }
 
         let msg = JsonRpcRequest::new(RequestId::Number(id), method, Some(params));
-        if let Err(err) = write_json_message(&self.writer, &self.wire_log, Some(method), &msg) {
+        let deadline = Instant::now() + self.request_timeout;
+        if let Err(err) =
+            write_json_message_with_deadline(&self.writer, Some(method), &msg, deadline)
+        {
             remove_pending(&self.pending, &self.pending_started, id);
+            if matches!(err, AcpError::Timeout(_)) {
+                drop(self.shutdown());
+            }
             return Err(err);
         }
-
-        match rx.recv_timeout(self.request_timeout) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => {
-                remove_pending(&self.pending, &self.pending_started, id);
-                Err(AcpError::Timeout(method.to_owned()))
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                remove_pending(&self.pending, &self.pending_started, id);
-                Err(AcpError::ChannelClosed)
-            }
-        }
-    }
-
-    /// Send a JSON-RPC notification without waiting for a response.
-    pub fn notify(&self, method: &str, params: Value) -> Result<(), AcpError> {
-        if !self.is_alive() {
-            return Err(AcpError::ProcessExited("process is not running".to_owned()));
-        }
-        let msg = JsonRpcNotification::new(method, Some(params));
-        write_json_message(&self.writer, &self.wire_log, Some(method), &msg)
-    }
-
-    /// Cleanly close stdin, terminate the OS process tree if running, and join reader threads.
-    pub fn shutdown(&self) -> Result<(), AcpError> {
-        self.alive.store(false, Ordering::Release);
-
-        if let Ok(mut guard) = self.writer.lock() {
-            guard.take();
-        }
-
-        fail_all_pending(&self.pending, &self.pending_started, "process shutdown requested");
-        self.os_guard.terminate();
-
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            if let Ok(None) = child.try_wait()
-                && let Err(err) = child.kill()
-                && err.kind() != io::ErrorKind::InvalidInput
-            {
-                return Err(AcpError::Io(err));
-            }
-            if let Err(err) = child.wait() {
-                return Err(AcpError::Io(err));
-            }
-        }
-
-        join_thread(&self.reader_thread);
-        join_thread(&self.stderr_thread);
-        Ok(())
+        Ok((id, rx))
     }
 
     fn call_typed<P: Serialize, R: DeserializeOwned>(

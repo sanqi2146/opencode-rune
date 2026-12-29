@@ -510,6 +510,10 @@ impl SettingsHost for App {
         crate::servers::remove::ask(self, url, tx);
     }
 
+    fn ask_remove_acp_server(&mut self, key: &str, tx: &mut Tx) {
+        crate::servers::remove::ask_acp(self, key, tx);
+    }
+
     fn set_server_hidden(&mut self, key: &ServerKey, hidden: bool, tx: &mut Tx) {
         self.set_server_hidden_tx(key, hidden, tx);
     }

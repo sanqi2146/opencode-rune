@@ -83,6 +83,51 @@ pub fn discover_in_path(path_var: &OsStr) -> Vec<DiscoveredCli> {
         .collect()
 }
 
+/// Resolve an explicit command or executable name using the same rules as discovery.
+///
+/// If `command` contains a path separator, it is probed directly (with Windows
+/// `.exe`/`.cmd`/`.bat` fallbacks). Otherwise `PATH` is scanned read-only.
+#[must_use]
+pub fn resolve_command_path(command: &str) -> Option<PathBuf> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    let path = Path::new(command);
+    if path.components().count() > 1 {
+        return probe_explicit_path(path);
+    }
+    let path_var = env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = env::split_paths(&path_var).collect();
+    resolve_command_in_dirs(command, &dirs)
+}
+
+#[cfg(windows)]
+fn probe_explicit_path(path: &Path) -> Option<PathBuf> {
+    const EXTS: &[&str] = &[".exe", ".cmd", ".bat"];
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let raw = path.as_os_str();
+    for ext in EXTS {
+        let mut candidate = raw.to_os_string();
+        candidate.push(ext);
+        let candidate_path = PathBuf::from(candidate);
+        if candidate_path.is_file() {
+            return Some(candidate_path);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn probe_explicit_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() && is_executable_unix(path) {
+        Some(path.to_path_buf())
+    } else {
+        None
+    }
+}
+
 fn resolve_command_in_dirs(command: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in dirs {
         if dir.as_os_str().is_empty() {

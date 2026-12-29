@@ -116,6 +116,8 @@ pub struct Dialog {
     pub url: TextEdit,
     pub name: TextEdit,
     pub password: SecretInput,
+    agy_available: Option<bool>,
+    agy_probe_gen: u64,
 }
 
 impl Default for Dialog {
@@ -126,6 +128,8 @@ impl Default for Dialog {
             url: TextEdit::default(),
             name: TextEdit::default(),
             password: SecretInput::empty(),
+            agy_available: None,
+            agy_probe_gen: 0,
         }
     }
 }
@@ -137,6 +141,8 @@ impl Dialog {
         self.session.step(SessionEvent::Close);
         self.password.clear_and_hide();
         self.password.set_focused(false);
+        self.agy_available = None;
+        self.agy_probe_gen = self.agy_probe_gen.wrapping_add(1);
     }
 }
 
@@ -167,18 +173,37 @@ pub fn open(s: &mut App, edit: Option<&str>, tx: &mut Tx) {
         None => Target::Add,
     };
     let state = State::new(target);
-    let d = s.kernel.slots.get_mut(&DIALOG);
-    d.link = TextEdit::new(&state.draft.link);
-    d.url = TextEdit::new(&state.draft.url);
-    d.name = TextEdit::new(&state.draft.name);
-    d.password.clear_and_hide();
-    if let Target::Edit(o) = &state.target
-        && let Some(pw) = o.password.as_ref()
-    {
-        pw.expose_secret(|text| d.password.replace_str(text));
+    let is_add = matches!(state.target, Target::Add);
+    let probe_gen = {
+        let d = s.kernel.slots.get_mut(&DIALOG);
+        d.link = TextEdit::new(&state.draft.link);
+        d.url = TextEdit::new(&state.draft.url);
+        d.name = TextEdit::new(&state.draft.name);
+        d.password.clear_and_hide();
+        if let Target::Edit(o) = &state.target
+            && let Some(pw) = o.password.as_ref()
+        {
+            pw.expose_secret(|text| d.password.replace_str(text));
+        }
+        d.agy_available = None;
+        d.agy_probe_gen = d.agy_probe_gen.wrapping_add(1);
+        focus_primary(d, state.method);
+        d.session.step(SessionEvent::Open(state));
+        d.agy_probe_gen
+    };
+    if is_add {
+        let deliver = s.deliverer();
+        crate::plugin_host::tasks::run_foreground(move || {
+            let ready = super::acp::is_antigravity_cli_available();
+            deliver(Box::new(move |s: &mut App, tx: &mut Tx| {
+                let d = s.kernel.slots.get_mut(&DIALOG);
+                if d.agy_probe_gen == probe_gen && d.session.is_open() {
+                    d.agy_available = Some(ready);
+                    tx.instant();
+                }
+            }) as Apply);
+        });
     }
-    focus_primary(d, state.method);
-    d.session.step(SessionEvent::Open(state));
     opencode_kernel::AppOverlays::on_overlay_opened(s, OVERLAY_ID, None);
 }
 
@@ -532,11 +557,10 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     let cancel = crate::widgets::button(t!("common.cancel"), ButtonVariant::Neutral).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| close(s, tx)).build(k).key("dialog-server-cancel");
     let submit = crate::widgets::button(submit_label, ButtonVariant::Contrast).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| submit_form(s, tx)).build(k).key("dialog-server-submit");
     let add_acp_btn = (state.target == Target::Add).then(|| {
-        let agy_ready = super::acp::is_antigravity_cli_available();
-        let label = if agy_ready {
-            "Add Antigravity (agy acp · Ready)"
+        let label = if d.agy_available == Some(true) {
+            t!("rune.dialog.server.acp.addAntigravityReady")
         } else {
-            "Add Antigravity (agy acp)"
+            t!("rune.dialog.server.acp.addAntigravity")
         };
         let btn = crate::widgets::button(label, ButtonVariant::Neutral)
             .disabled(v.disabled)
@@ -547,15 +571,15 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
             })
             .build(k)
             .key("dialog-server-add-acp-antigravity");
-        if agy_ready {
-            btn
-        } else {
+        if d.agy_available == Some(false) {
             row().gap(6.0).center_y().child(btn).child(
-                text("agy not in PATH")
+                text(t!("rune.dialog.server.acp.notInPath"))
                     .font(rune::TextStyle::new(11.0, 440.0).lh(14.0))
                     .color(p.faint)
                     .key("dialog-server-acp-hint"),
             )
+        } else {
+            btn
         }
     });
     // The clip goes on a child: on the card it would clip the card's own shadow too.

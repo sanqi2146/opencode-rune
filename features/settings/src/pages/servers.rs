@@ -245,9 +245,38 @@ fn connection_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, server:
             col().key(format!("settings-server-row-{}", server.key)).w_full().py(20.0).child(http_row_with::<H>(p, http, health.as_ref(), shell_key, open, hidden))
         }
         Kind::Own { .. } => own_row::<H>(s, p, server, shell_key, hidden),
-        Kind::Acp { command, args, .. } => {
+        Kind::Acp { key, command, args, .. } => {
             let cmd = if args.is_empty() { command.clone() } else { format!("{command} {}", args.join(" ")) };
             let badge = Some(("settings-server-acp-badge", "ACP · Zero Injection"));
+            let anchor = format!("settings-server-menu-{key}");
+            let open = s.popup().open_at(&anchor);
+            let server_key = server.key.clone();
+            let acp_key = key.clone();
+            let dots = crate::dots_menu_button::<H>(p, anchor.clone(), 20.0, open, move |s: &mut H, tx: &mut Tx| {
+                let mut menu = Menu::new(t!("settings.section.server"))
+                    .align(Align::End)
+                    .gap(6.0)
+                    .group(t!("settings.section.server"));
+                if s.server_is_hidden(&server_key) {
+                    menu = menu.item(Item::new("show", t!("server.menu.show")));
+                } else if s.server_can_hide(&server_key) {
+                    menu = menu.item(Item::new("hide", t!("server.menu.hide")));
+                }
+                menu = menu.separator().item(Item::new("remove", format!("{}…", t!("dialog.server.menu.remove"))));
+                let (skey, akey) = (server_key.clone(), acp_key.clone());
+                popup::open(s, menu, anchor.clone(), tx, move |s: &mut H, picked, tx| match picked {
+                    Some("show") => {
+                        tx.instant();
+                        s.set_server_hidden(&skey, false, tx);
+                    }
+                    Some("hide") => {
+                        tx.instant();
+                        s.set_server_hidden(&skey, true, tx);
+                    }
+                    Some("remove") => s.ask_remove_acp_server(&akey, tx),
+                    _ => {}
+                });
+            });
             col()
                 .key(format!("settings-server-row-{}", server.key))
                 .w_full()
@@ -257,7 +286,8 @@ fn connection_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, server:
                         .w_full()
                         .gap(16.0)
                         .center_y()
-                        .child(server_lead(p, server.health.as_ref(), server.name.clone(), cmd, badge, hidden)),
+                        .child(server_lead(p, server.health.as_ref(), server.name.clone(), cmd, badge, hidden))
+                        .child(row().gap(8.0).center_y().child(dots)),
                 )
         }
     }

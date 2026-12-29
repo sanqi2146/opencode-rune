@@ -87,14 +87,14 @@ impl Availability {
     /// `serverPagesConnection` (`:81-84`).
     pub fn pages_connection(&self) -> Option<&ServerConn> {
         match self {
-            Availability::Ready { connection, .. } => Some(connection),
+            Availability::Ready { connection, .. } if connection.http().is_some() => Some(connection),
             _ => None,
         }
     }
 
     /// `canIndexServerSettings` (`:86-89`): search lists a server's settings only while its pages open.
     pub fn can_index(&self) -> bool {
-        matches!(self, Availability::Ready { .. })
+        self.pages_connection().is_some()
     }
 
     /// The health the switcher's dot shows (`selectSettingsServerHealth`, `:96-105`).

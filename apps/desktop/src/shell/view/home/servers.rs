@@ -137,7 +137,8 @@ fn server_row(s: &App, p: &Pal, v: &ServerView, selected: bool, collapsed: bool)
     let actions_w = 8.0 + 20.0 + 4.0 + 20.0;
     let fade = surface(hovered);
     let (menu_target, add_target) = (key.clone(), key.clone());
-    let add_enabled = !v.failed() || auth;
+    let is_acp = matches!(v.conn, ServerConn::Acp { .. });
+    let add_enabled = !is_acp && (!v.failed() || auth);
     let mut add = super::projects::icon_button(p, &["home-server-add-", v.key.as_str()].concat(), t!("home.project.add"), &ic::FOLDER_ADD_LEFT, false).help(t!("home.project.add"));
     add = if add_enabled { add.on_press(move |s: &mut App, tx: &mut Tx| choose_project(s, &add_target, tx)) } else { add.disabled(true).opacity(0.5).hit().cursor(rune::Cursor::NotAllowed) };
     let actions = row()
@@ -251,7 +252,7 @@ pub(super) fn choose_project(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     if authenticate(s, key, tx) {
         return;
     }
-    if s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().any(|v| v.key == *key && v.failed()) {
+    if s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().any(|v| v.key == *key && (v.failed() || matches!(v.conn, ServerConn::Acp { .. }))) {
         return;
     }
     let server = key.clone();
@@ -264,9 +265,10 @@ pub(super) fn choose_project(s: &mut App, key: &ServerKey, tx: &mut Tx) {
 /// another shows), then Remove… (an added server's, which asks first).
 fn open_menu(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     let Some(v) = s.kernel.slots.get(&crate::projects::HOME_STATE).servers.iter().find(|v| v.key == *key) else { return };
-    let http = match &v.conn {
-        ServerConn::Http { http, .. } => Some(http.url.clone()),
-        _ => None,
+    let (http, acp_key) = match &v.conn {
+        ServerConn::Http { http, .. } => (Some(http.url.clone()), None),
+        ServerConn::Acp { key, .. } => (None, Some(key.as_str().to_owned())),
+        _ => (None, None),
     };
     let can_hide = crate::servers::registry::can_hide(s, key);
     let mut menu = Menu::new(t!("settings.section.server"))
@@ -278,17 +280,18 @@ fn open_menu(s: &mut App, key: &ServerKey, tx: &mut Tx) {
     if can_hide {
         menu = menu.item(Item::new("hide", t!("server.menu.hide")));
     }
-    if http.is_some() {
+    if http.is_some() || acp_key.is_some() {
         menu = menu.separator().item(Item::new("remove", [t!("dialog.server.menu.remove"), "…"].concat()));
     }
     let key = key.clone();
-    popup::open_drawn(s, menu, menu_key(&key), tx, move |s: &mut App, picked, tx| match (picked, &http) {
-        (Some("edit"), Some(url)) => crate::servers::dialog::open(s, Some(url), tx),
-        (Some("hide"), _) => {
+    popup::open_drawn(s, menu, menu_key(&key), tx, move |s: &mut App, picked, tx| match (picked, &http, &acp_key) {
+        (Some("edit"), Some(url), _) => crate::servers::dialog::open(s, Some(url), tx),
+        (Some("hide"), _, _) => {
             tx.instant();
             s.set_server_hidden_tx(&key, true, tx);
         }
-        (Some("remove"), Some(url)) => crate::servers::remove::ask(s, url, tx),
+        (Some("remove"), Some(url), _) => crate::servers::remove::ask(s, url, tx),
+        (Some("remove"), None, Some(acp)) => crate::servers::remove::ask_acp(s, acp, tx),
         _ => {}
     });
 }

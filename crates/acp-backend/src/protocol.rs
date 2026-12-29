@@ -29,14 +29,18 @@ pub const METHOD_URL_ELICITATION: &str = "session/url_elicitation";
 #[serde(untagged)]
 pub enum RequestId {
     Number(u64),
+    Signed(i64),
     String(String),
+    Null,
 }
 
 impl fmt::Display for RequestId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(n) => write!(f, "{n}"),
+            Self::Signed(n) => write!(f, "{n}"),
             Self::String(s) => f.write_str(s),
+            Self::Null => f.write_str("null"),
         }
     }
 }
@@ -227,12 +231,44 @@ pub struct AgentCapabilities {
 }
 
 impl AgentCapabilities {
+    fn has_nested_session_capability(&self, key: &str) -> bool {
+        self.extra
+            .get("sessionCapabilities")
+            .and_then(Value::as_object)
+            .and_then(|map| map.get(key))
+            .is_some_and(|val| !val.is_null() && val.as_bool() != Some(false))
+    }
+
+    /// True if the agent advertises `loadSession` or nested `sessionCapabilities.load`.
+    #[must_use]
+    pub fn supports_load_session(&self) -> bool {
+        self.load_session || self.has_nested_session_capability("load")
+    }
+
+    /// True if the agent advertises `resumeSession` or nested `sessionCapabilities.resume`.
+    #[must_use]
+    pub fn supports_resume_session(&self) -> bool {
+        self.resume_session || self.has_nested_session_capability("resume")
+    }
+
+    /// True if the agent advertises `listSessions` or nested `sessionCapabilities.list`.
+    #[must_use]
+    pub fn supports_list_sessions(&self) -> bool {
+        self.list_sessions || self.has_nested_session_capability("list")
+    }
+
+    /// True if the agent advertises `forkSession` or nested `sessionCapabilities.fork`.
+    #[must_use]
+    pub fn supports_fork_session(&self) -> bool {
+        self.fork_session || self.has_nested_session_capability("fork")
+    }
+
     /// Choose the safest supported strategy for opening an existing session.
     #[must_use]
     pub fn open_strategy(&self) -> SessionOpenStrategy {
-        if self.resume_session {
+        if self.supports_resume_session() {
             SessionOpenStrategy::ResumeHotAttach
-        } else if self.load_session {
+        } else if self.supports_load_session() {
             SessionOpenStrategy::LoadWithReplay
         } else {
             SessionOpenStrategy::NewOnly

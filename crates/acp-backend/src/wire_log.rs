@@ -12,6 +12,14 @@ use crate::preset::{AcpPreset, validate_launch_args};
 /// Default in-memory ring buffer capacity for raw ACP JSON-RPC frames.
 pub const DEFAULT_WIRE_LOG_CAPACITY: usize = 512;
 
+/// Default maximum total payload bytes retained across all buffered wire log frames (4 MiB).
+pub const DEFAULT_WIRE_LOG_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum payload bytes retained per single wire log frame (64 KiB).
+pub const DEFAULT_WIRE_LOG_MAX_FRAME_BYTES: usize = 64 * 1024;
+
+const TRUNCATION_SUFFIX: &str = "...[truncated]";
+
 /// Direction of one captured JSON-RPC frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WireDirection {
@@ -30,24 +38,47 @@ pub struct WireLogEntry {
     pub latency_ms: Option<u64>,
 }
 
+struct WireLogState {
+    entries: VecDeque<WireLogEntry>,
+    total_bytes: usize,
+}
+
 /// Fixed-capacity in-memory ring buffer for ACP wire inspection.
 ///
 /// Entries are never written to disk and contain only protocol frames already
 /// exchanged with the child process.
 pub struct WireLogBuffer {
     capacity: usize,
+    max_bytes: usize,
+    max_frame_bytes: usize,
     next_seq: AtomicU64,
-    entries: Mutex<VecDeque<WireLogEntry>>,
+    state: Mutex<WireLogState>,
 }
 
 impl WireLogBuffer {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(
+            capacity,
+            DEFAULT_WIRE_LOG_MAX_BYTES,
+            DEFAULT_WIRE_LOG_MAX_FRAME_BYTES,
+        )
+    }
+
+    #[must_use]
+    pub fn with_limits(capacity: usize, max_bytes: usize, max_frame_bytes: usize) -> Self {
         let cap = capacity.max(1);
+        let frame_limit = max_frame_bytes.max(1);
+        let byte_limit = max_bytes.max(frame_limit);
         Self {
             capacity: cap,
+            max_bytes: byte_limit,
+            max_frame_bytes: frame_limit,
             next_seq: AtomicU64::new(1),
-            entries: Mutex::new(VecDeque::with_capacity(cap.min(64))),
+            state: Mutex::new(WireLogState {
+                entries: VecDeque::with_capacity(cap.min(64)),
+                total_bytes: 0,
+            }),
         }
     }
 
@@ -63,6 +94,8 @@ impl WireLogBuffer {
         payload_json: String,
         latency_ms: Option<u64>,
     ) {
+        let payload_json = truncate_utf8(payload_json, self.max_frame_bytes);
+        let entry_bytes = entry_byte_len(&method, &payload_json);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let entry = WireLogEntry {
             seq,
@@ -72,32 +105,40 @@ impl WireLogBuffer {
             payload_json,
             latency_ms,
         };
-        if let Ok(mut guard) = self.entries.lock() {
-            if guard.len() >= self.capacity {
-                guard.pop_front();
+        if let Ok(mut guard) = self.state.lock() {
+            while !guard.entries.is_empty()
+                && (guard.entries.len() >= self.capacity
+                    || guard.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
+            {
+                if let Some(evicted) = guard.entries.pop_front() {
+                    let evicted_bytes = entry_byte_len(&evicted.method, &evicted.payload_json);
+                    guard.total_bytes = guard.total_bytes.saturating_sub(evicted_bytes);
+                }
             }
-            guard.push_back(entry);
+            guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
+            guard.entries.push_back(entry);
         }
     }
 
     #[must_use]
     pub fn snapshot(&self) -> Vec<WireLogEntry> {
-        match self.entries.lock() {
-            Ok(guard) => guard.iter().cloned().collect(),
+        match self.state.lock() {
+            Ok(guard) => guard.entries.iter().cloned().collect(),
             Err(_) => Vec::new(),
         }
     }
 
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.clear();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.entries.clear();
+            guard.total_bytes = 0;
         }
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        match self.entries.lock() {
-            Ok(guard) => guard.len(),
+        match self.state.lock() {
+            Ok(guard) => guard.entries.len(),
             Err(_) => 0,
         }
     }
@@ -110,6 +151,14 @@ impl WireLogBuffer {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        match self.state.lock() {
+            Ok(guard) => guard.total_bytes,
+            Err(_) => 0,
+        }
     }
 }
 
@@ -142,6 +191,29 @@ impl ZeroInjectionReport {
             args: preset.args.clone(),
         }
     }
+}
+
+fn entry_byte_len(method: &Option<String>, payload_json: &str) -> usize {
+    payload_json
+        .len()
+        .saturating_add(method.as_ref().map_or(0, String::len))
+}
+
+fn truncate_utf8(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let suffix_len = TRUNCATION_SUFFIX.len();
+    let keep_budget = max_bytes.saturating_sub(suffix_len);
+    let mut cut = keep_budget.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    if max_bytes >= suffix_len {
+        text.push_str(TRUNCATION_SUFFIX);
+    }
+    text
 }
 
 // Standalone native crate intentionally avoids depending on `opencode-platform`.

@@ -54,7 +54,7 @@ impl AcpPool {
     ) -> Result<Arc<AcpProcess>, AcpError> {
         let key = PoolKey::new(&preset.key, &cwd);
 
-        {
+        let stale = {
             let mut guard = self
                 .entries
                 .lock()
@@ -63,9 +63,12 @@ impl AcpPool {
                 if existing.is_alive() {
                     return Ok(Arc::clone(existing));
                 }
-                guard.remove(&key);
+                guard.remove(&key)
+            } else {
+                None
             }
-        }
+        };
+        drop(stale);
 
         let config = AcpClientConfig {
             preset,
@@ -75,12 +78,28 @@ impl AcpPool {
         };
         let spawned = Arc::new(AcpProcess::spawn(config, on_event, on_permission)?);
 
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| AcpError::Protocol("ACP pool lock poisoned".to_owned()))?;
-        guard.insert(key, Arc::clone(&spawned));
-        Ok(spawned)
+        let (selected, discarded) = {
+            let mut guard = self
+                .entries
+                .lock()
+                .map_err(|_| AcpError::Protocol("ACP pool lock poisoned".to_owned()))?;
+            if let Some(existing) = guard.get(&key) {
+                if existing.is_alive() {
+                    (Arc::clone(existing), Some(spawned))
+                } else {
+                    let prev = guard.insert(key, Arc::clone(&spawned));
+                    (spawned, prev)
+                }
+            } else {
+                guard.insert(key, Arc::clone(&spawned));
+                (spawned, None)
+            }
+        };
+        if let Some(extra) = discarded {
+            drop(extra.shutdown());
+            drop(extra);
+        }
+        Ok(selected)
     }
 
     /// Look up an already-running process for `(server_key, cwd)`.
