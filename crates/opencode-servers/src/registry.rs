@@ -17,6 +17,15 @@ pub enum ServerConn {
     Http { http: HttpBase, auth_token: Option<bool>, display_name: Option<String>, label: Option<String> },
     /// A server a plugin contributes (`ServerConnection.Plugin`, `registry.tsx:168-183`).
     Plugin { key: ServerKey, plugin: String, status: PluginStatus, managed: bool, display_name: Option<String>, label: Option<String> },
+    /// A local or piped Agent Client Protocol (ACP) server (e.g. `agy acp`).
+    Acp {
+        key: ServerKey,
+        command: String,
+        args: Vec<String>,
+        preset: Option<String>,
+        display_name: Option<String>,
+        label: Option<String>,
+    },
 }
 
 impl ServerConn {
@@ -24,12 +33,34 @@ impl ServerConn {
         Some(ServerConn::Http { http: HttpBase::new(normalize_server_url(url)?), auth_token: None, display_name: None, label: None })
     }
 
+    pub fn acp_server(
+        key: ServerKey,
+        command: String,
+        args: Vec<String>,
+        preset: Option<String>,
+        display_name: Option<String>,
+        label: Option<String>,
+    ) -> ServerConn {
+        ServerConn::Acp { key, command, args, preset, display_name, label }
+    }
+
+    pub fn is_acp(&self) -> bool {
+        matches!(self, ServerConn::Acp { .. })
+    }
+
+    pub fn acp_command(&self) -> Option<(&str, &[String])> {
+        match self {
+            ServerConn::Acp { command, args, .. } => Some((command.as_str(), args.as_slice())),
+            _ => None,
+        }
+    }
+
     /// `ServerConnection.key` (`registry.tsx:190-199`).
     pub fn key(&self) -> ServerKey {
         match self {
             ServerConn::Sidecar { .. } => ServerKey::sidecar(),
             ServerConn::Http { http, .. } => ServerKey::new(&http.url),
-            ServerConn::Plugin { key, .. } => key.clone(),
+            ServerConn::Plugin { key, .. } | ServerConn::Acp { key, .. } => key.clone(),
         }
     }
 
@@ -44,20 +75,26 @@ impl ServerConn {
         match self {
             ServerConn::Sidecar { http, .. } | ServerConn::Http { http, .. } => Some(http),
             ServerConn::Plugin { status: PluginStatus::Ready { http }, .. } => Some(http),
-            ServerConn::Plugin { .. } => None,
+            ServerConn::Plugin { .. } | ServerConn::Acp { .. } => None,
         }
     }
 
     pub fn display_name(&self) -> Option<&str> {
         match self {
-            ServerConn::Sidecar { display_name, .. } | ServerConn::Http { display_name, .. } | ServerConn::Plugin { display_name, .. } => display_name.as_deref(),
+            ServerConn::Sidecar { display_name, .. }
+            | ServerConn::Http { display_name, .. }
+            | ServerConn::Plugin { display_name, .. }
+            | ServerConn::Acp { display_name, .. } => display_name.as_deref(),
         }
     }
 
     /// The badge a row shows beside the name (`WSL`, `SSH`).
     pub fn label(&self) -> Option<&str> {
         match self {
-            ServerConn::Sidecar { label, .. } | ServerConn::Http { label, .. } | ServerConn::Plugin { label, .. } => label.as_deref(),
+            ServerConn::Sidecar { label, .. }
+            | ServerConn::Http { label, .. }
+            | ServerConn::Plugin { label, .. }
+            | ServerConn::Acp { label, .. } => label.as_deref(),
         }
     }
 
@@ -91,6 +128,7 @@ impl ServerConn {
             ServerConn::Plugin { status, .. } => Credentials { controller: String::new(), auth: status.http().map(HttpBase::credentials) },
             ServerConn::Http { http, .. } => Credentials { controller: http.credentials(), auth: Some(http.credentials()) },
             ServerConn::Sidecar { http, .. } => Credentials { controller: String::new(), auth: Some(http.credentials()) },
+            ServerConn::Acp { .. } => Credentials { controller: String::new(), auth: None },
         }
     }
 }
@@ -116,9 +154,17 @@ impl std::fmt::Debug for Credentials {
 }
 
 /// `serverName` (`registry.tsx:21-27`): the custom name, else the address without its scheme.
+/// For ACP servers, falls back to `preset`, `command`, or `"ACP"`.
 pub fn server_name(conn: &ServerConn, ignore_display_name: bool) -> String {
     if let Some(name) = conn.display_name().filter(|_| !ignore_display_name) {
         return name.to_owned();
+    }
+    if let ServerConn::Acp { preset, command, .. } = conn {
+        if let Some(p) = preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return p.to_owned();
+        }
+        let cmd = command.trim();
+        return if cmd.is_empty() { "ACP".to_owned() } else { cmd.to_owned() };
     }
     let url = conn.http().map(|h| h.url.as_str()).unwrap_or("");
     url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_owned()
@@ -181,6 +227,67 @@ pub fn saved_http_json(url: &str, username: Option<&str>, password: Option<&str>
     let mut v = json!({ "type": "http", "http": base });
     if let Some(t) = auth_token {
         v["authToken"] = json!(t);
+    }
+    if let Some(n) = display_name {
+        v["displayName"] = json!(n);
+    }
+    if let Some(l) = label {
+        v["label"] = json!(l);
+    }
+    v
+}
+
+/// A saved ACP server as `server.list` keeps it (`{ "type": "acp", "command": ..., ... }`).
+/// Never reads tokens or credential files and never injects `--dangerously-skip-permissions`.
+pub fn acp_from_json(v: &Value) -> Option<ServerConn> {
+    if v["type"].as_str() != Some("acp") {
+        return None;
+    }
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let nonempty = |v: &Value| v.as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned);
+    let command = nonempty(&v["command"])?;
+    let args = v["args"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    let preset = nonempty(&v["preset"]);
+    let key = nonempty(&v["key"])
+        .map(ServerKey::new)
+        .unwrap_or_else(|| ServerKey::new(format!("acp:{}", preset.as_deref().unwrap_or(&command))));
+    Some(ServerConn::Acp {
+        key,
+        command,
+        args,
+        preset,
+        display_name: text(&v["displayName"]),
+        label: text(&v["label"]),
+    })
+}
+
+/// The inverse of [`acp_from_json`] for an ACP server; None for the other variants.
+pub fn acp_to_json(conn: &ServerConn) -> Option<Value> {
+    let ServerConn::Acp { key, command, args, preset, display_name, label } = conn else { return None };
+    Some(saved_acp_json(key.as_str(), command, args, preset.as_deref(), display_name.as_deref(), label.as_deref()))
+}
+
+/// The saved ACP record shared by the desktop list and the connection registry.
+/// Never reads tokens or credential files and never injects `--dangerously-skip-permissions`.
+pub fn saved_acp_json(
+    key: &str,
+    command: &str,
+    args: &[String],
+    preset: Option<&str>,
+    display_name: Option<&str>,
+    label: Option<&str>,
+) -> Value {
+    let mut v = json!({
+        "type": "acp",
+        "key": key,
+        "command": command,
+        "args": args,
+    });
+    if let Some(p) = preset.map(str::trim).filter(|p| !p.is_empty()) {
+        v["preset"] = json!(p);
     }
     if let Some(n) = display_name {
         v["displayName"] = json!(n);

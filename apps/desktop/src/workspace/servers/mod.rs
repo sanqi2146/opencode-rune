@@ -5,6 +5,7 @@
 //! keys them, one list every window shares: a server is added to the app, not switched to by a
 //! window. Add server and Edit server are [`dialog`], over [`machine`]; Remove… asks in [`remove`].
 
+pub mod acp;
 pub mod dialog;
 mod half;
 pub mod health;
@@ -221,8 +222,15 @@ struct Registry {
     list: Vec<Server>,
 }
 
+#[derive(Default)]
+struct AcpRegistry {
+    loaded: bool,
+    list: Vec<acp::AcpServer>,
+}
+
 thread_local! {
     static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
+    static ACP_REGISTRY: RefCell<AcpRegistry> = RefCell::new(AcpRegistry::default());
     static VERSION: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -231,6 +239,16 @@ fn with<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
         if !r.loaded {
             r.loaded = true;
             r.list = load();
+        }
+        f(r)
+    })
+}
+
+fn with_acp<R>(f: impl FnOnce(&mut AcpRegistry) -> R) -> R {
+    ACP_REGISTRY.with_borrow_mut(|r| {
+        if !r.loaded {
+            r.loaded = true;
+            r.list = load_acp();
         }
         f(r)
     })
@@ -266,6 +284,38 @@ pub(super) fn find<R>(url: &str, f: impl FnOnce(&Server) -> R) -> Option<R> {
     })
 }
 
+/// The saved ACP servers, in the order added.
+pub fn acp_list() -> Vec<acp::AcpServer> {
+    with_acp(|r| r.list.clone())
+}
+
+/// Persists an ACP server entry, replacing any existing entry with the same `key`.
+pub fn add_acp(entry: acp::AcpServer) {
+    with_acp(|r| {
+        match r.list.iter_mut().find(|x| x.key == entry.key) {
+            Some(x) => *x = entry,
+            None => r.list.push(entry),
+        }
+        save_acp(&r.list);
+    });
+    changed();
+}
+
+/// Removes an ACP server entry by `key`.
+pub fn remove_acp(key: &str) -> Option<acp::AcpServer> {
+    let gone = with_acp(|r| {
+        let at = r.list.iter().position(|x| x.key == key)?;
+        Some(r.list.remove(at))
+    });
+    if gone.is_some() {
+        with_acp(|r| save_acp(&r.list));
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = acp::shutdown_server(key);
+        changed();
+    }
+    gone
+}
+
 /// The saved list: Desktop's global `server.list`, each `{type: "http", http: {url, username?, password?}, displayName}`.
 fn load() -> Vec<Server> {
     let Some(v) = crate::storage::json("opencode.global.dat", "server") else { return Vec::new() };
@@ -281,14 +331,62 @@ fn load() -> Vec<Server> {
         .collect()
 }
 
-fn save(list: &[Server]) {
-    let list: Vec<Value> = list
+fn load_acp() -> Vec<acp::AcpServer> {
+    let Some(v) = crate::storage::json("opencode.global.dat", "server") else { return Vec::new() };
+    v["list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let opencode_servers::registry::ServerConn::Acp { key, command, args, preset, display_name, label } =
+                opencode_servers::acp_from_json(s)? else { return None };
+            if acp::validate_args(&args).is_err() {
+                return None;
+            }
+            Some(acp::AcpServer {
+                key: key.as_str().to_owned(),
+                command,
+                args,
+                preset,
+                name: display_name.filter(|s| !s.is_empty()),
+                label,
+            })
+        })
+        .collect()
+}
+
+fn save_all(http_list: &[Server], acp_list: &[acp::AcpServer]) {
+    let mut list: Vec<Value> = http_list
         .iter()
         .map(|s| opencode_servers::registry::saved_http_json(&s.url, s.username.as_deref(), s.password.as_deref(), s.name.as_deref(), s.label.as_deref(), s.auth_token))
         .collect();
+    list.extend(acp_list.iter().map(|a| {
+        opencode_servers::saved_acp_json(
+            &a.key,
+            &a.command,
+            &a.args,
+            a.preset.as_deref(),
+            a.name.as_deref(),
+            a.label.as_deref(),
+        )
+    }));
     crate::storage::update("opencode.global.dat", "server", |m| {
         m.insert("list".into(), Value::Array(list));
     });
+}
+
+fn save(list: &[Server]) {
+    let acp_entries = ACP_REGISTRY.with_borrow(|r| {
+        if r.loaded { r.list.clone() } else { load_acp() }
+    });
+    save_all(list, &acp_entries);
+}
+
+fn save_acp(list: &[acp::AcpServer]) {
+    let http_entries = REGISTRY.with_borrow(|r| {
+        if r.loaded { r.list.clone() } else { load() }
+    });
+    save_all(&http_entries, list);
 }
 
 /// `checkServerHealth`: `/api/info` with Basic auth (`username` defaulting to `"opencode"`, and

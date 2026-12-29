@@ -245,6 +245,21 @@ fn connection_row<H: SettingsHost + PopupHost + 'static>(s: &H, p: &Pal, server:
             col().key(format!("settings-server-row-{}", server.key)).w_full().py(20.0).child(http_row_with::<H>(p, http, health.as_ref(), shell_key, open, hidden))
         }
         Kind::Own { .. } => own_row::<H>(s, p, server, shell_key, hidden),
+        Kind::Acp { command, args, .. } => {
+            let cmd = if args.is_empty() { command.clone() } else { format!("{command} {}", args.join(" ")) };
+            let badge = Some(("settings-server-acp-badge", "ACP"));
+            col()
+                .key(format!("settings-server-row-{}", server.key))
+                .w_full()
+                .py(20.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(16.0)
+                        .center_y()
+                        .child(server_lead(p, server.health.as_ref(), server.name.clone(), cmd, badge, hidden)),
+                )
+        }
     }
 }
 

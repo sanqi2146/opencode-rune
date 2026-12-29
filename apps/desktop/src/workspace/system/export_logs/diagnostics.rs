@@ -467,6 +467,7 @@ fn build_servers_json(app: &App) -> Value {
                     plugin_server_count += 1;
                     ("plugin", sanitize_safe_id(plugin, 64), *managed)
                 }
+                ServerConn::Acp { .. } => ("acp", None, false),
             };
             let signed_out = listed.iter().any(|l| l.key == key && l.signed_out);
             let (status, raw_version) = match crate::servers::health::get(&key) {

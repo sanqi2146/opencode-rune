@@ -427,6 +427,12 @@ impl SettingsHost for App {
                             state_name: plugin_state_name(c.rec.state),
                         })
                     }
+                    ServerConn::Acp { key, command, args, preset, .. } => ServerKind::Acp {
+                        key: key.as_str().to_owned(),
+                        command: command.clone(),
+                        args: args.clone(),
+                        preset: preset.clone(),
+                    },
                 };
                 // A sign-in on its way shows as starting (`selectPluginStatus`).
                 let conn = match e.conn {

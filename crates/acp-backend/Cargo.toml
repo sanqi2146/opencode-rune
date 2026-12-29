@@ -1,0 +1,14 @@
+[package]
+name = "acp-backend"
+version = "0.1.0"
+description = "Standalone Agent Client Protocol (ACP) JSON-RPC 2.0 over stdio client backend"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

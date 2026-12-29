@@ -531,13 +531,24 @@ pub fn view(s: &App, p: &Pal, cx: &rune::Cx<App>) -> Vec<El> {
     };
     let cancel = crate::widgets::button(t!("common.cancel"), ButtonVariant::Neutral).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| close(s, tx)).build(k).key("dialog-server-cancel");
     let submit = crate::widgets::button(submit_label, ButtonVariant::Contrast).disabled(v.disabled).on_press(|s: &mut App, tx: &mut Tx| submit_form(s, tx)).build(k).key("dialog-server-submit");
+    let add_acp_btn = (state.target == Target::Add).then(|| {
+        crate::widgets::button("Add Antigravity (agy acp)", ButtonVariant::Neutral)
+            .disabled(v.disabled)
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                if super::acp::add_antigravity_preset(s).is_ok() {
+                    close(s, tx);
+                }
+            })
+            .build(k)
+            .key("dialog-server-add-acp-antigravity")
+    });
     // The clip goes on a child: on the card it would clip the card's own shadow too.
     let card = col().w_full().clip_rounded(12.0)
         .child(row().key("dialog-server-header").w_full().padding(16.0).center_y().child(text(title).font(rune::TextStyle::new(13.0, 530.0).lh(16.0).tracking(-0.04)).color(p.text)))
         // `divider-v2`: a 1 point rule drawn at half its height (`scaleY(0.5)`).
         .child(rune::hairline(p.q.border_strong).w_full())
         .child(col().key("dialog-server-body").w_full().min_w(0.0).px(16.0).pt(16.0).pb(8.0).child(body))
-        .child(row().key("dialog-server-footer").w_full().padding(16.0).gap(8.0).child(rune::spacer()).child(cancel).child(submit));
+        .child(row().key("dialog-server-footer").w_full().padding(16.0).gap(8.0).children(add_acp_btn).child(rune::spacer()).child(cancel).child(submit));
     // `<Dialog fit class="settings-server-dialog">` (`servers/connect/dialog.tsx`): the normal size.
     // A normal-size dialog sits on `bg-layer-01` (`overlays/dialog/dialog.css:27`).
     let card = col().radius(12.0).fill(p.layer1).elevate(p.overlay).child(card);

@@ -58,7 +58,7 @@ impl ServerView {
         match &self.conn {
             ServerConn::Plugin { status, .. } => status.http().is_none() && self.health == Some(Health::Auth),
             ServerConn::Http { .. } => server_health::is_unauthorized(self.health.as_ref()),
-            ServerConn::Sidecar { .. } => false,
+            ServerConn::Sidecar { .. } | ServerConn::Acp { .. } => false,
         }
     }
 
