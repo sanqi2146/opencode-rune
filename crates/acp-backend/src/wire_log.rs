@@ -144,6 +144,8 @@ impl ZeroInjectionReport {
     }
 }
 
+// Standalone native crate intentionally avoids depending on `opencode-platform`.
+#[allow(clippy::disallowed_methods)]
 fn unix_timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

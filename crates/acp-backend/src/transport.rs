@@ -102,8 +102,8 @@ pub(crate) fn join_thread(slot: &Mutex<Option<JoinHandle<()>>>) {
     };
     if let Some(join) = handle {
         let current = thread::current().id();
-        if join.thread().id() != current && join.join().is_err() {
-            return;
+        if join.thread().id() != current {
+            drop(join.join());
         }
     }
 }
@@ -253,9 +253,7 @@ fn dispatch_response(pending: &PendingMap, resp: JsonRpcResponse) {
         Some(err) => Err(AcpError::Rpc(err)),
         None => Ok(resp.result.unwrap_or(Value::Null)),
     };
-    if let Err(_err) = tx.send(outcome) {
-        return;
-    }
+    drop(tx.send(outcome));
 }
 
 fn handle_server_request(

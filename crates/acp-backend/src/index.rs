@@ -132,7 +132,8 @@ impl SessionIndex {
         } else {
             self.entries.push(entry);
         }
-        self.entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        self.entries
+            .sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     }
 
     /// Remove an entry keyed by `(server_key, session_id)`.
@@ -240,11 +241,13 @@ impl SessionIndex {
         }
 
         others.extend(by_id.into_values());
-        others.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        others.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         self.entries = others;
     }
 }
 
+// Standalone native crate intentionally avoids depending on `opencode-platform`.
+#[allow(clippy::disallowed_methods)]
 fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
