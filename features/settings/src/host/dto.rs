@@ -93,6 +93,13 @@ pub enum ServerKind {
     Http(HttpServer),
     /// Listed by a plugin's server source (`<plugin>:<id>`).
     Plugin(PluginServerInfo),
+    /// A local or piped Agent Client Protocol (ACP) server (e.g. `agy acp`).
+    Acp {
+        key: String,
+        command: String,
+        args: Vec<String>,
+        preset: Option<String>,
+    },
 }
 
 /// One server as Settings shows it (`SettingsServer`).
@@ -112,6 +119,9 @@ impl ServerEntry {
     pub fn address(&self) -> String {
         match (&self.kind, &self.connection) {
             (ServerKind::Own { address }, _) => address.clone(),
+            (ServerKind::Acp { command, args, .. }, _) => {
+                if args.is_empty() { command.clone() } else { format!("{command} {}", args.join(" ")) }
+            }
             (_, Some(c)) => c.http().map(|h| h.url.clone()).unwrap_or_default(),
             (ServerKind::Http(s), None) => s.url.clone(),
             (ServerKind::Plugin(_), None) => String::new(),

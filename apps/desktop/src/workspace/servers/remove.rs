@@ -13,15 +13,20 @@ use crate::palette::{Pal, kit};
 
 pub const OVERLAY_ID: &str = "dialog.server_remove";
 
+pub enum Target {
+    Http(String),
+    Acp(String),
+}
+
 #[derive(Default)]
 pub enum State {
     #[default]
     Closed,
-    Confirming { url: String, label: String },
+    Confirming { target: Target, label: String },
 }
 
 pub enum Event {
-    Asked { url: String, label: String },
+    Asked { target: Target, label: String },
     Cancelled,
     Confirmed,
 }
@@ -29,23 +34,23 @@ pub enum Event {
 enum Effect {
     Opened,
     Closed,
-    Remove(String),
+    Remove(Target),
 }
 
 pub(crate) static REMOVE: opencode_kernel::Slot<State> = opencode_kernel::Slot::new();
 
 fn step(state: &mut State, event: Event) -> Vec<Effect> {
     match (std::mem::take(state), event) {
-        (State::Closed, Event::Asked { url, label }) => {
-            *state = State::Confirming { url, label };
+        (State::Closed, Event::Asked { target, label }) => {
+            *state = State::Confirming { target, label };
             vec![Effect::Opened]
         }
-        (State::Confirming { .. }, Event::Asked { url, label }) => {
-            *state = State::Confirming { url, label };
+        (State::Confirming { .. }, Event::Asked { target, label }) => {
+            *state = State::Confirming { target, label };
             vec![]
         }
         (State::Confirming { .. }, Event::Cancelled) => vec![Effect::Closed],
-        (State::Confirming { url, .. }, Event::Confirmed) => vec![Effect::Closed, Effect::Remove(url)],
+        (State::Confirming { target, .. }, Event::Confirmed) => vec![Effect::Closed, Effect::Remove(target)],
         (State::Closed, Event::Cancelled | Event::Confirmed) => vec![],
     }
 }
@@ -60,10 +65,16 @@ pub fn dispatch(s: &mut App, event: Event, tx: &mut Tx) {
                 opencode_kernel::AppOverlays::on_overlay_opened(s, OVERLAY_ID, return_focus);
             }
             Effect::Closed => opencode_kernel::AppOverlays::on_overlay_closed(s, OVERLAY_ID),
-            Effect::Remove(url) => {
+            Effect::Remove(Target::Http(url)) => {
                 let key = super::key_for_url(&url);
                 super::remove_offering(s, &url);
                 s.remove_server_tabs_everywhere(&key, tx);
+                super::dialog::sync(s, tx);
+            }
+            Effect::Remove(Target::Acp(key)) => {
+                let server_key = opencode_kit::servers::ServerKey::new(&key);
+                super::remove_acp(&key);
+                s.remove_server_tabs_everywhere(&server_key, tx);
                 super::dialog::sync(s, tx);
             }
         }
@@ -171,7 +182,19 @@ impl App {
 /// Remove… on a saved server's menu: asks before `url` goes.
 pub fn ask(s: &mut App, url: &str, tx: &mut Tx) {
     let Some(label) = super::find(url, super::Server::label) else { return };
-    dispatch(s, Event::Asked { url: url.to_owned(), label }, tx);
+    dispatch(s, Event::Asked { target: Target::Http(url.to_owned()), label }, tx);
+}
+
+/// Remove… on a saved ACP server's menu: asks before `key` goes.
+pub fn ask_acp(s: &mut App, key: &str, tx: &mut Tx) {
+    let Some(label) = super::acp_list()
+        .into_iter()
+        .find(|entry| entry.key == key)
+        .map(|entry| entry.display_label())
+    else {
+        return;
+    };
+    dispatch(s, Event::Asked { target: Target::Acp(key.to_owned()), label }, tx);
 }
 
 pub fn cancel(s: &mut App, tx: &mut Tx) {

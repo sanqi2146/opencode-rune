@@ -161,7 +161,7 @@ impl ProjectSwitcherHost for App {
             let kind = match &e.conn {
                 conn if conn.is_local_builtin() => ServerKind::Current,
                 ServerConn::Plugin { .. } => ServerKind::Plugin,
-                ServerConn::Sidecar { .. } | ServerConn::Http { .. } => ServerKind::Remote,
+                ServerConn::Sidecar { .. } | ServerConn::Http { .. } | ServerConn::Acp { .. } => ServerKind::Remote,
             };
             let drilled = drilled.clone();
             let read = move |s: &mut App| {

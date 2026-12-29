@@ -1,0 +1,231 @@
+name: Fork Windows Build (ACP Dual-Kernel)
+
+# Standalone fork CI workflow for feat/acp-dual-kernel.
+# Uses only standard GitHub-hosted free runners (ubuntu-latest, windows-2025).
+# Never modifies upstream workflows to keep rebases conflict-free.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/acp-dual-kernel
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  guardrails-and-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: check-crates-linux
+          save-if: true
+
+      - name: Run repository guardrails
+        run: bash scripts/guardrails.sh
+
+      - name: Verify ACP compliance invariants
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          def strip_comments(text: str) -> str:
+              pattern = re.compile(
+                  r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"',
+                  re.MULTILINE,
+              )
+              return pattern.sub(
+                  lambda m: m.group(0) if m.group(0).startswith('"') else "\n" * m.group(0).count("\n"),
+                  text,
+              )
+
+          def strip_comments_and_strings(text: str) -> str:
+              pattern = re.compile(
+                  r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"',
+                  re.MULTILINE,
+              )
+              return pattern.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+
+          errors = []
+
+          acp_dir = pathlib.Path("crates/acp-backend/src")
+          acp_ui = pathlib.Path("apps/desktop/src/workspace/servers/acp.rs")
+          targets = sorted(acp_dir.rglob("*.rs")) if acp_dir.is_dir() else []
+          if not targets:
+              errors.append("crates/acp-backend/src contains no .rs files")
+          if acp_ui.is_file():
+              targets.append(acp_ui)
+          else:
+              errors.append(f"Missing expected file: {acp_ui}")
+
+          # 1. No .gemini path reads or OAuth token extraction (comments stripped)
+          forbidden_re = re.compile(
+              r'(\.gemini\b|oauth[_-]?token|OAuthToken|access[_-]?token|refresh[_-]?token)',
+              re.IGNORECASE,
+          )
+          for path in targets:
+              cleaned = strip_comments(path.read_text(encoding="utf-8"))
+              for idx, line in enumerate(cleaned.splitlines(), 1):
+                  m = forbidden_re.search(line)
+                  if m:
+                      errors.append(
+                          f"{path}:{idx}: forbidden credential/path reference `{m.group(0)}`"
+                      )
+
+          # 2. No `unsafe` in crates/acp-backend/src except os_proc.rs
+          if acp_dir.is_dir():
+              unsafe_re = re.compile(r'\bunsafe\s+')
+              for path in sorted(acp_dir.rglob("*.rs")):
+                  if path.name == "os_proc.rs":
+                      continue
+                  cleaned = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+                  for idx, line in enumerate(cleaned.splitlines(), 1):
+                      if unsafe_re.search(line):
+                          errors.append(
+                              f"{path}:{idx}: `unsafe` is only allowed in crates/acp-backend/src/os_proc.rs"
+                          )
+
+          # 3. preset.rs antigravity() defaults must not include --dangerously-skip-permissions
+          preset_path = acp_dir / "preset.rs"
+          if preset_path.is_file():
+              preset_code = strip_comments(preset_path.read_text(encoding="utf-8"))
+              m = re.search(r'\bfn\s+antigravity\s*\(', preset_code)
+              if not m:
+                  errors.append(f"{preset_path}: could not locate `fn antigravity(`")
+              else:
+                  brace_start = preset_code.find("{", m.end())
+                  if brace_start == -1:
+                      errors.append(f"{preset_path}: could not locate body of `fn antigravity(`")
+                  else:
+                      depth = 0
+                      end = brace_start
+                      for i in range(brace_start, len(preset_code)):
+                          ch = preset_code[i]
+                          if ch == "{":
+                              depth += 1
+                          elif ch == "}":
+                              depth -= 1
+                              if depth == 0:
+                                  end = i + 1
+                                  break
+                      body = preset_code[brace_start:end]
+                      if "--dangerously-skip-permissions" in body:
+                          errors.append(
+                              f"{preset_path}: antigravity() must not include --dangerously-skip-permissions by default"
+                          )
+          else:
+              errors.append(f"Missing expected file: {preset_path}")
+
+          # 4. No #[test], #[cfg(test)], or dbg! in ACP modules
+          ban_test_re = re.compile(r'(#\s*\[\s*test\s*\]|#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]|\bdbg!\s*)')
+          for path in targets:
+              cleaned = strip_comments_and_strings(path.read_text(encoding="utf-8"))
+              for idx, line in enumerate(cleaned.splitlines(), 1):
+                  m = ban_test_re.search(line)
+                  if m:
+                      errors.append(
+                          f"{path}:{idx}: forbidden macro/attribute `{m.group(0).strip()}`"
+                      )
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+
+          print(f"ACP compliance invariants passed ({len(targets)} files checked).")
+          PY
+
+      - name: Check core backend and feature crates
+        run: |
+          cargo check -p acp-backend -p opencode-servers -p opencode-runtime -p opencode-feature-projects -p opencode-feature-settings
+
+      - name: Clippy (-D warnings)
+        run: |
+          cargo clippy --no-deps -p acp-backend -p opencode-servers -p opencode-runtime -- -D warnings
+
+      - name: Check wasm32 target (opencode-web)
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check -p opencode-web --lib --target wasm32-unknown-unknown
+
+  build-windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      OPENCODE_RUNE_VERSION: 0.0.1-acp
+      OPENCODE_RUNE_BUILD_CHANNEL: dev
+      OPENCODE_RUNE_WINDOW_TITLE: "OpenCode (Rune) ACP"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+          save-if: true
+
+      - name: Cache libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/seer/ghostty-vt
+          key: ghostty-vt-windows-x64-${{ hashFiles('crates/terminal/build.rs', 'crates/terminal/build_support.rs') }}
+
+      - id: zig
+        name: Read Zig version
+        run: |
+          version=$(sed -n 's/^pub const ZIG_VERSION: &str = "\(.*\)";$/\1/p' crates/terminal/build_support.rs)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Could not read ZIG_VERSION from crates/terminal/build_support.rs." >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Zig toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/seer/ghostty-vt/zig-*-${{ steps.zig.outputs.version }}
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}
+
+      - name: Clippy Windows FFI (acp-backend, opencode-servers)
+        run: cargo clippy --no-deps -p acp-backend -p opencode-servers -- -D warnings
+
+      - name: Build single Windows x64 portable zip (release-quick)
+        shell: pwsh
+        run: |
+          cargo build --profile release-quick -p opencode-desktop --bin opencode-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $outDir = Join-Path $env:RUNNER_TEMP "windows"
+          New-Item -ItemType Directory -Force $outDir | Out-Null
+          Compress-Archive -Path "target/release-quick/opencode-desktop.exe" -DestinationPath (Join-Path $outDir "OpenCode-Rune-ACP-windows-x64-portable.zip") -Force
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-rune-acp-windows-x64-portable
+          path: ${{ runner.temp }}/windows
+          retention-days: 14

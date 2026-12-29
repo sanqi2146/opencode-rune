@@ -76,6 +76,10 @@ pub fn list(s: &App) -> Vec<Entry> {
         let name = x.label();
         out.push(Entry { conn: x.into_conn(), name });
     }
+    for a in crate::servers::acp_list() {
+        let name = a.display_label();
+        out.push(Entry { conn: a.into_conn(), name });
+    }
     for c in crate::plugin_host::contributed_servers(s).into_iter().filter(|c| !c.by_address() && c.rec.listed) {
         let status = match c.rec.state {
             ServerState::Ready if !c.rec.url.is_empty() => {

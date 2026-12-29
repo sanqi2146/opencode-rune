@@ -374,6 +374,8 @@ pub trait SettingsHost: opencode_kernel::AppEnv + opencode_kernel::AppFeedback +
     }
     /// Remove… on a saved server: asks before the server at `url` goes.
     fn ask_remove_http_server(&mut self, _url: &str, _tx: &mut Tx) {}
+    /// Remove… on a saved ACP server: asks before the server keyed `key` goes.
+    fn ask_remove_acp_server(&mut self, _key: &str, _tx: &mut Tx) {}
     fn server_is_hidden(&self, _key: &ServerKey) -> bool {
         false
     }

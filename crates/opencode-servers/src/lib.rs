@@ -29,4 +29,4 @@ pub mod sidecar;
 pub mod tabs;
 
 pub use opencode_kit::servers::{HttpBase, ProbeResult, Route, ServerKey, ServerScope, TabKey};
-pub use registry::{Credentials, ServerConn};
+pub use registry::{Credentials, ServerConn, acp_from_json, acp_to_json, saved_acp_json};

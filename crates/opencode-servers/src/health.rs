@@ -44,6 +44,7 @@ impl Input {
         let key = conn.key();
         match (conn, conn.http()) {
             (ServerConn::Plugin { status: PluginStatus::Stage(stage), .. }, _) => Input::Staged { key, stage: *stage },
+            (ServerConn::Acp { .. }, _) => Input::Staged { key, stage: PluginStage::Stopped },
             (_, Some(http)) => Input::Endpoint { key, http: http.clone(), managed: conn.managed() },
             (_, None) => Input::Staged { key, stage: PluginStage::Failed },
         }

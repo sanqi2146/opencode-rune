@@ -49,6 +49,11 @@ pub fn availability(input: Input<'_>) -> Availability {
     if let Some(ServerConn::Plugin { status: PluginStatus::Stage(stage), .. }) = input.connection {
         return staged(*stage);
     }
+    // ACP servers do not use HTTP 401 / `/api/info` probes; keep them available unless a caller
+    // passes explicit ACP health state.
+    if let Some(conn @ ServerConn::Acp { .. }) = input.connection {
+        return Availability::Ready { connection: conn.clone(), health: input.health.cloned() };
+    }
     let Some(conn) = input.connection else {
         if let Some(Some(stage)) = input.source {
             return staged(stage);
@@ -82,14 +87,14 @@ impl Availability {
     /// `serverPagesConnection` (`:81-84`).
     pub fn pages_connection(&self) -> Option<&ServerConn> {
         match self {
-            Availability::Ready { connection, .. } => Some(connection),
+            Availability::Ready { connection, .. } if connection.http().is_some() => Some(connection),
             _ => None,
         }
     }
 
     /// `canIndexServerSettings` (`:86-89`): search lists a server's settings only while its pages open.
     pub fn can_index(&self) -> bool {
-        matches!(self, Availability::Ready { .. })
+        self.pages_connection().is_some()
     }
 
     /// The health the switcher's dot shows (`selectSettingsServerHealth`, `:96-105`).
